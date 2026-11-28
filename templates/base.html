@@ -3,7 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Local3494</title>
+    {% set seo = (public_seo|default({})).get(request.endpoint) %}
+    <title>{{ seo[0] if seo else 'Local 3494 Member Portal' }}</title>
+    {% if seo %}<meta name="description" content="{{ seo[1] }}"><link rel="canonical" href="{{ seo[2] }}"><meta property="og:title" content="{{ seo[0] }}"><meta property="og:description" content="{{ seo[1] }}"><meta property="og:url" content="{{ seo[2] }}"><meta property="og:type" content="website"><meta name="twitter:card" content="summary">{% else %}<meta name="robots" content="noindex, nofollow">{% endif %}
     <link rel="manifest" href="/static/manifest.json">
     <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">
     <link rel="icon" href="/static/icons/favicon-32x32.png" sizes="32x32" type="image/png">
@@ -155,7 +157,7 @@
                 {% endif %}
 
                 <!-- Mobile Toggle -->
-                <button id="mobile-menu-btn" class="md:hidden text-gray-300 hover:text-white p-2">
+                <button id="mobile-menu-btn" aria-label="Menu" aria-controls="mobile-menu" aria-expanded="false" class="md:hidden text-gray-300 hover:text-white p-2">
                     <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
                 </button>
             </div>
@@ -427,6 +429,7 @@
         if (mobileMenuBtn && mobileMenu) {
             mobileMenuBtn.addEventListener('click', function() {
                 mobileMenu.classList.toggle('hidden');
+                mobileMenuBtn.setAttribute('aria-expanded', String(!mobileMenu.classList.contains('hidden')));
             });
         }
 
@@ -614,13 +617,16 @@
       }
 
       messaging.onMessage(function(payload) {
-        // Foreground notification — show as a toast
-        console.log('Foreground notification:', payload);
-        // You can add a toast UI here if desired
+        // The bell is the trusted destination; don't render untrusted payload URLs.
+        const cue = document.getElementById('foreground-notice');
+        if (!cue) return;
+        cue.querySelector('span').textContent = 'New notification available.';
+        cue.hidden = false;
       });
     </script>
     {% endif %}
 
+    {% if session.get('user_id') or session.get('family_user_id') %}<div id="foreground-notice" role="status" hidden style="position:fixed;bottom:1rem;right:1rem;z-index:100;background:#fff;color:#152b44;padding:1rem;border:2px solid #152b44;border-radius:.5rem"><span></span> <a href="{{ url_for('family_home') if session.get('role') == 'family' else url_for('members') }}" style="text-decoration:underline">Open portal home</a></div>{% endif %}
     {% block scripts %}{% endblock %}
 
     <script>

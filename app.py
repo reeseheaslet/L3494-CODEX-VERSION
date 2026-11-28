@@ -402,6 +402,32 @@ def get_member_visible_event(db, event_id):
 from timecard_checker import create_timecard_blueprint
 app.register_blueprint(create_timecard_blueprint(require_member_access))
 
+# Only these intentionally public pages are advertised to search engines.
+PUBLIC_SEARCH_PAGES = {
+    'index': ('Local 3494 | Home', 'News, events and information from Local 3494.', '/'),
+    'about': ('About | Local 3494', 'Learn about Local 3494 and our community.', '/about'),
+    'contact': ('Contact | Local 3494', 'Contact Local 3494 with questions or comments.', '/contact'),
+    'events': ('Events | Local 3494', 'Explore public Local 3494 events.', '/events'),
+    'store': ('Store | Local 3494', 'Browse the Local 3494 public store.', '/store'),
+    'gallery': ('Gallery | Local 3494', 'Explore the Local 3494 public photo gallery.', '/gallery'),
+}
+
+@app.context_processor
+def inject_public_seo():
+    base = BASE_URL.rstrip('/')
+    return {'public_seo': {key: (title, description, base + path)
+                           for key, (title, description, path) in PUBLIC_SEARCH_PAGES.items()}}
+
+@app.get('/robots.txt')
+def robots_txt():
+    return app.response_class('User-agent: *\nDisallow: /members\nDisallow: /family\nDisallow: /admin\nSitemap: ' + BASE_URL.rstrip('/') + '/sitemap.xml\n', mimetype='text/plain')
+
+@app.get('/sitemap.xml')
+def sitemap_xml():
+    from xml.sax.saxutils import escape as xml_escape
+    urls = ''.join('<url><loc>' + xml_escape(BASE_URL.rstrip('/') + page[2]) + '</loc></url>' for page in PUBLIC_SEARCH_PAGES.values())
+    return app.response_class('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + urls + '</urlset>', mimetype='application/xml')
+
 @app.route('/')
 def index():
     db = get_db()
