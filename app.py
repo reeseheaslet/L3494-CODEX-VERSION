@@ -3458,28 +3458,67 @@ def admin_delete_member():
     
     member_name = member['name']
     
+    files_to_remove = []
     try:
         with db:
-            # Delete related data first (foreign key cleanup)
-            # Remove family links where this member is the linked firefighter
-            db.execute("UPDATE members SET linked_member_id = NULL WHERE linked_member_id = ?", (member_id,))
-            # Delete any pending invites they sent
-            db.execute("DELETE FROM family_invitations WHERE firefighter_id = ?", (member_id,))
-            # Cascade delete all related data
-            db.execute('DELETE FROM event_signups WHERE member_id = ?', (member_id,))
-            db.execute('DELETE FROM chat_messages WHERE member_id = ?', (member_id,))
-            db.execute('DELETE FROM family_chat WHERE member_id = ?', (member_id,))
-            db.execute('DELETE FROM discussion_posts WHERE author_id = ?', (member_id,))
-            db.execute('DELETE FROM discussion_comments WHERE author_id = ?', (member_id,))
-            db.execute('DELETE FROM discussion_reactions WHERE member_id = ?', (member_id,))
-            db.execute('DELETE FROM push_tokens WHERE user_id = ?', (member_id,))
-            db.execute('DELETE FROM notification_preferences WHERE user_id = ?', (member_id,))
-            db.execute('DELETE FROM family_photos WHERE uploader_id = ?', (member_id,))
-            db.execute('DELETE FROM member_photos WHERE uploader_id = ?', (member_id,))
-            db.execute('DELETE FROM photo_comments WHERE commenter_id = ?', (member_id,))
-            # Delete the member
-            db.execute("DELETE FROM members WHERE id = ?", (member_id,))
-    
+            db.execute('BEGIN IMMEDIATE')
+            def columns(table):
+                return {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
+            def delete_if_present(table, column):
+                if column in columns(table):
+                    db.execute(f'DELETE FROM {table} WHERE {column}=?', (member_id,))
+            def clear_if_present(table, column):
+                if column in columns(table):
+                    db.execute(f'UPDATE {table} SET {column}=NULL WHERE {column}=?', (member_id,))
+
+            # Capture all files whose owning rows are removed, including comments on owned posts.
+            attachments = db.execute("""SELECT image_filename FROM discussion_comments
+                WHERE image_filename IS NOT NULL AND (author_id=? OR post_id IN
+                (SELECT id FROM discussion_posts WHERE author_id=?))""", (member_id, member_id)).fetchall()
+            for row in attachments:
+                files_to_remove.append(('discussion_comments', 'image_filename', 'images/discussion_attachments', DISCUSSION_ATTACHMENTS_FOLDER, row[0]))
+            for table, photo_type, folder, relative in (
+                ('family_photos', 'family', UPLOAD_FOLDER, 'images/family'),
+                ('member_photos', 'member', MEMBER_UPLOAD_FOLDER, 'images/members')):
+                for photo in db.execute(f'SELECT id, filename FROM {table} WHERE uploader_id=?', (member_id,)).fetchall():
+                    db.execute('DELETE FROM photo_comments WHERE photo_type=? AND photo_id=?', (photo_type, photo['id']))
+                    files_to_remove.append((table, 'filename', relative, folder, photo['filename']))
+            if member['profile_photo']:
+                files_to_remove.append(('members', 'profile_photo', 'images/profiles', PROFILE_PHOTO_FOLDER, member['profile_photo']))
+
+            db.execute("DELETE FROM discussion_reactions WHERE member_id=? OR post_id IN (SELECT id FROM discussion_posts WHERE author_id=?) OR comment_id IN (SELECT id FROM discussion_comments WHERE author_id=? OR post_id IN (SELECT id FROM discussion_posts WHERE author_id=?))", (member_id, member_id, member_id, member_id))
+            db.execute("DELETE FROM discussion_comments WHERE author_id=? OR post_id IN (SELECT id FROM discussion_posts WHERE author_id=?)", (member_id, member_id))
+            db.execute('DELETE FROM discussion_posts WHERE author_id=?', (member_id,))
+            for table, column in (('family_invitations','firefighter_id'), ('event_signups','member_id'),
+                                  ('event_declines','member_id'), ('family_event_rsvps','user_id'),
+                                  ('chat_messages','member_id'), ('family_chat','member_id'),
+                                  ('push_tokens','user_id'), ('notification_preferences','user_id'),
+                                  ('notifications','user_id'), ('password_reset_tokens','member_id'),
+                                  ('family_photos','uploader_id'), ('member_photos','uploader_id'),
+                                  ('photo_comments','commenter_id')):
+                delete_if_present(table, column)
+            if columns('event_messages'):
+                author_column, _ = event_message_schema(db)
+                delete_if_present('event_messages', author_column)
+            for table, column in (('members','linked_member_id'), ('events','created_by'),
+                                  ('photo_albums','created_by'), ('member_photo_albums','created_by'),
+                                  ('member_documents','added_by')):
+                clear_if_present(table, column)
+            community_cols = columns('family_community_events')
+            if 'created_by_id' in community_cols:
+                creator_info = next(row for row in db.execute('PRAGMA table_info(family_community_events)') if row['name'] == 'created_by_id')
+                # Some deployed schemas declared this polymorphic ID NOT NULL.
+                anonymous_id = 0 if creator_info['notnull'] else None
+                db.execute("UPDATE family_community_events SET created_by_id=?, created_by_name='Deleted member' WHERE created_by_id=?", (anonymous_id, member_id))
+            if 'created_by' in community_cols:
+                clear_if_present('family_community_events', 'created_by')
+            db.execute('DELETE FROM members WHERE id=?', (member_id,))
+
+        # Remove only files no longer referenced, and only after the transaction commits.
+        for table, column, relative, folder, filename in files_to_remove:
+            if filename and not db.execute(f'SELECT 1 FROM {table} WHERE {column}=? LIMIT 1', (filename,)).fetchone():
+                _remove_owned_photo(folder, filename)
+                _remove_owned_photo(os.path.join(app.root_path, 'static', relative), filename)
     finally:
         db.close()
 

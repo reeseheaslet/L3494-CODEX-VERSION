@@ -127,3 +127,34 @@ def test_family_store_accepts_only_visible_items(setup):
     assert client.post('/family/store/order', data=data).status_code == 302
     with connect() as db:
         assert db.execute('SELECT COUNT(*) FROM store_orders').fetchone()[0] == 1
+
+
+def test_member_deletion_cleans_dependents_after_commit(setup, tmp_path, monkeypatch):
+    client, connect = setup
+    monkeypatch.setattr(union_app, 'MEMBER_UPLOAD_FOLDER', str(tmp_path / 'photos'))
+    monkeypatch.setattr(union_app, 'PROFILE_PHOTO_FOLDER', str(tmp_path / 'profiles'))
+    monkeypatch.setattr(union_app, 'DISCUSSION_ATTACHMENTS_FOLDER', str(tmp_path / 'attachments'))
+    for name in ('photos', 'profiles', 'attachments'):
+        (tmp_path / name).mkdir()
+    (tmp_path / 'photos' / 'owned.png').write_bytes(b'photo')
+    (tmp_path / 'profiles' / 'profile.png').write_bytes(b'photo')
+    (tmp_path / 'attachments' / 'comment.png').write_bytes(b'photo')
+    with connect() as db:
+        db.execute("UPDATE members SET role='super_admin' WHERE id=55")
+        db.execute("INSERT INTO members (id,name,email,password,role,status,profile_photo) VALUES (56,'Deleted','del@example.test','x','member','active','profile.png')")
+        db.execute("INSERT INTO discussion_posts (id,category_id,author_id,title,body) VALUES (10,1,56,'Post','body')")
+        db.execute("INSERT INTO discussion_comments (id,post_id,author_id,body,image_filename) VALUES (11,10,55,'reply','comment.png')")
+        db.execute("INSERT INTO discussion_reactions (post_id,comment_id,member_id,reaction_type) VALUES (10,11,55,'like')")
+        db.execute("INSERT INTO member_photos (id,uploader_id,filename) VALUES (12,56,'owned.png')")
+        db.execute("INSERT INTO photo_comments (photo_id,photo_type,commenter_id,comment) VALUES (12,'member',55,'reply')")
+        db.execute("INSERT INTO event_declines (event_id,member_id) VALUES (77,56)")
+        db.execute("UPDATE events SET created_by=56 WHERE id=77")
+    assert client.post('/admin/members/delete', data={'member_id':'56'}).status_code == 302
+    with connect() as db:
+        for table in ('discussion_posts','discussion_comments','discussion_reactions','member_photos','photo_comments'):
+            assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
+        assert db.execute('SELECT created_by FROM events WHERE id=77').fetchone()[0] is None
+        assert db.execute('SELECT COUNT(*) FROM event_declines WHERE member_id=56').fetchone()[0] == 0
+    assert not (tmp_path / 'photos' / 'owned.png').exists()
+    assert not (tmp_path / 'profiles' / 'profile.png').exists()
+    assert not (tmp_path / 'attachments' / 'comment.png').exists()
