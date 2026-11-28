@@ -1816,28 +1816,24 @@ def family_union_event_signup(event_id):
         return redirect(url_for('login'))
 
     db = get_db()
-    if not db.execute("SELECT 1 FROM members WHERE id = ? AND status = 'active'", (session['user_id'],)).fetchone():
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute("SELECT 1 FROM members WHERE id=? AND status='active'", (session['user_id'],)).fetchone():
+                flash('Your account is not active.', 'error')
+                return redirect(url_for('login'))
+            event = db.execute("""SELECT signup_enabled FROM events WHERE id=?
+                AND instr(',' || replace(COALESCE(visibility, ''), ' ', '') || ',', ',family_section,') > 0""", (event_id,)).fetchone()
+            if not event or not event['signup_enabled']:
+                flash('Event not found or signup is unavailable.', 'error')
+                return redirect(url_for('family_events'))
+            user_id = session['user_id']
+            db.execute('DELETE FROM event_declines WHERE event_id=? AND member_id=?', (event_id, user_id))
+            db.execute("""INSERT INTO event_signups (event_id, member_id, note)
+                SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM event_signups WHERE event_id=? AND member_id=?)""",
+                (event_id, user_id, request.form.get('note', '').strip(), event_id, user_id))
+    finally:
         db.close()
-        flash('Your account is not active.', 'error')
-        return redirect(url_for('login'))
-    event = db.execute("""
-        SELECT signup_enabled FROM events WHERE id = ?
-        AND instr(',' || replace(COALESCE(visibility, ''), ' ', '') || ',', ',family_section,') > 0
-    """, (event_id,)).fetchone()
-    if not event or not event['signup_enabled']:
-        db.close()
-        flash('Event not found or signup is unavailable.', 'error')
-        return redirect(url_for('family_events'))
-
-    user_id = session['user_id']
-    db.execute("DELETE FROM event_declines WHERE event_id = ? AND member_id = ?", (event_id, user_id))
-    db.execute("""
-        INSERT INTO event_signups (event_id, member_id, note)
-        SELECT ?, ?, ? WHERE NOT EXISTS
-            (SELECT 1 FROM event_signups WHERE event_id = ? AND member_id = ?)
-    """, (event_id, user_id, request.form.get('note', '').strip(), event_id, user_id))
-    db.commit()
-    db.close()
     flash('You are signed up for the event.', 'success')
     return redirect(url_for('family_events'))
 
