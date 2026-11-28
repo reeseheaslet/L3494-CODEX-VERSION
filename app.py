@@ -2219,8 +2219,8 @@ def family_photos_upload():
             db.execute('BEGIN IMMEDIATE')
             if album_id is not None and not db.execute("SELECT 1 FROM photo_albums WHERE id=? AND status='approved'", (album_id,)).fetchone():
                 raise ValueError('Album not found.')
-            file.save(os.path.join(UPLOAD_FOLDER, filename))
             saved = True
+            file.save(os.path.join(UPLOAD_FOLDER, filename))
             db.execute("INSERT INTO family_photos (uploader_id, filename, caption, album_id, status) VALUES (?, ?, ?, ?, 'approved')", (get_member_id(), filename, caption or None, album_id))
         committed = True
 
@@ -2545,8 +2545,8 @@ def member_photos_upload():
             db.execute('BEGIN IMMEDIATE')
             if album_id is not None and not db.execute("SELECT 1 FROM member_photo_albums WHERE id=? AND status='approved'", (album_id,)).fetchone():
                 raise ValueError('Album not found.')
-            file.save(os.path.join(MEMBER_UPLOAD_FOLDER, filename))
             saved = True
+            file.save(os.path.join(MEMBER_UPLOAD_FOLDER, filename))
             db.execute("INSERT INTO member_photos (uploader_id, filename, caption, album_id, status) VALUES (?, ?, ?, ?, 'approved')", (get_member_id(), filename, caption or None, album_id))
         committed = True
 
@@ -2999,11 +2999,13 @@ def upload_profile_photo():
             if not member:
                 raise ValueError('Member not found')
             old_filename = member['profile_photo']
-            file.save(os.path.join(PROFILE_PHOTO_FOLDER, filename))
+            old_is_shared = old_filename and db.execute('SELECT 1 FROM members WHERE profile_photo=? AND id<>? LIMIT 1', (old_filename, get_member_id())).fetchone()
             saved = True
+            file.save(os.path.join(PROFILE_PHOTO_FOLDER, filename))
             db.execute('UPDATE members SET profile_photo=? WHERE id=?', (filename, get_member_id()))
         committed = True
-        _remove_owned_photo(PROFILE_PHOTO_FOLDER, old_filename)
+        if not old_is_shared:
+            _remove_owned_photo(PROFILE_PHOTO_FOLDER, old_filename)
         flash('Profile photo updated successfully!', 'success')
     except Exception:
         if saved and not committed:
