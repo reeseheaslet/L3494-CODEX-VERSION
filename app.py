@@ -19,11 +19,21 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from PIL import Image, UnidentifiedImageError
 from urllib.parse import urlparse
-from db import get_db, init_db
+from db import get_db, init_db, close_request_connections
 import firebase_admin
 from firebase_admin import credentials, messaging as fcm_messaging
 
 app = Flask(__name__)
+app.teardown_request(close_request_connections)
+
+@app.errorhandler(sqlite3.OperationalError)
+def handle_sqlite_operational_error(error):
+    # Extended result codes retain the primary result code in the low byte.
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return 'The database is busy. Please try again shortly.', 503, {'Retry-After': '10'}
+    raise error
+
 def load_signing_key():
     configured = os.environ.get('FLASK_SECRET_KEY')
     if configured:

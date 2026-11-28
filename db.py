@@ -2,13 +2,31 @@ import sqlite3
 import os
 import json
 from werkzeug.security import generate_password_hash
+from flask import g, has_request_context
 
 DB_PATH = os.path.join(os.path.dirname(__file__), 'union.db')
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    if has_request_context():
+        g.setdefault('_sqlite_connections', []).append(conn)
     return conn
+
+
+def close_request_connections(error=None):
+    """Rollback abandoned writes and close every connection opened during a request."""
+    for conn in g.pop('_sqlite_connections', []):
+        try:
+            conn.rollback()
+        except sqlite3.ProgrammingError:
+            # Routes may already have explicitly closed their connection.
+            pass
+        finally:
+            try:
+                conn.close()
+            except sqlite3.ProgrammingError:
+                pass
 
 def init_db():
     db = get_db()
