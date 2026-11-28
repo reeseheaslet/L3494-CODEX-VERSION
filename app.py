@@ -1173,7 +1173,8 @@ def _submit_store_order(store_type, destination):
                         raise ValueError('Invalid item.')
                     if isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 100:
                         raise ValueError('Quantity must be between 1 and 100.')
-                    detail = db.execute("SELECT * FROM store_items WHERE id=? AND active=1" + (" AND store_type='public'" if store_type == 'public' else ''), (item_id,)).fetchone()
+                    eligibility = {'public': " AND store_type='public'", 'family': " AND store_type IN ('public','family','members_family')", 'member': ''}[store_type]
+                    detail = db.execute("SELECT * FROM store_items WHERE id=? AND active=1" + eligibility, (item_id,)).fetchone()
                     if not detail:
                         raise ValueError('An item is no longer available.')
                     sizes = json.loads(detail['sizes']) if detail['sizes'] else []
@@ -1239,6 +1240,12 @@ def family_store():
             item['sizes_list'] = []
     
     return render_template('family_store.html', items=items_list)
+
+@app.route('/family/store/order', methods=['POST'])
+def family_store_order():
+    if not require_family_access():
+        return redirect(url_for('login'))
+    return _submit_store_order('family', 'family_store')
 
 @app.route('/shift-calendar')
 def shift_calendar():

@@ -26,7 +26,7 @@ def setup(tmp_path, monkeypatch):
         db.execute("INSERT INTO store_items (id,name,price,sizes,store_type,active) VALUES (42,'Shirt',10,'[\"M\",\"L\"]','public',1)")
     client = union_app.app.test_client()
     with client.session_transaction() as session:
-        session.update(user_id=55,username='Test',role='member',status='active',user_type='member')
+        session.update(user_id=55,username='Test',role='member',status='active',user_type='member', password_version=union_app.session_password_version('x'))
     return client, connect
 
 
@@ -113,3 +113,17 @@ def test_photo_upload_validates_content_and_cleans_failed_insert(setup, tmp_path
         db.execute("CREATE TRIGGER fail_upload BEFORE INSERT ON member_photos BEGIN SELECT RAISE(ABORT, 'test'); END")
     client.post('/members/photos/upload', data={'album_id':'17', 'photo':(photo(), 'same.png')})
     assert len(list(folder.iterdir())) == 2
+
+
+def test_family_store_accepts_only_visible_items(setup):
+    client, connect = setup
+    with connect() as db:
+        db.execute("INSERT INTO store_items (id,name,price,store_type,active) VALUES (43,'Family item',5,'family',1)")
+        db.execute("INSERT INTO store_items (id,name,price,store_type,active) VALUES (44,'Member item',5,'member',1)")
+    data = {'name':'Test','email':'x@example.test','payment_method':'venmo'}
+    data['items_json'] = json.dumps([{'item_id':'43','quantity':1}])
+    assert b'Family item' in client.post('/family/store/order', data=data).data
+    data['items_json'] = json.dumps([{'item_id':'44','quantity':1}])
+    assert client.post('/family/store/order', data=data).status_code == 302
+    with connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM store_orders').fetchone()[0] == 1

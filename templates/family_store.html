@@ -118,7 +118,7 @@
                 <!-- Order Form Card -->
                 <div class="bg-white rounded-lg border border-gray-200 shadow-sm p-6" id="order-form-card">
                     <h3 class="font-heading font-bold text-navy text-lg mb-5">Checkout</h3>
-                    <form id="order-form" method="POST" action="/store/order">
+                    <form id="order-form" method="POST" action="{{ url_for('family_store_order') }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <!-- Name -->
                         <div class="mb-4">
