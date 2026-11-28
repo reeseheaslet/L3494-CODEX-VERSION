@@ -19,7 +19,7 @@ def _build_event_database(path):
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
             role TEXT NOT NULL,
-            profile_photo TEXT
+            profile_photo TEXT, status TEXT DEFAULT 'active', password TEXT DEFAULT 'x'
         );
         CREATE TABLE events (
             id INTEGER PRIMARY KEY,
@@ -52,7 +52,7 @@ def _build_event_database(path):
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
     """)
-    db.execute("INSERT INTO members VALUES (1, 'Test Member', 'member', NULL)")
+    db.execute("INSERT INTO members (id, name, role, profile_photo) VALUES (1, 'Test Member', 'member', NULL)")
     db.execute("""
         INSERT INTO events
         VALUES (1, 'Visible Event', 'Details', 'Station 31', '2026-09-11',
@@ -75,6 +75,7 @@ def test_event_detail_uses_canonical_message_schema_and_visibility(tmp_path, mon
 
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(user_id=1, username='Test Member', role='member', status='active')
 
     visible = client.get('/members/events/1')
@@ -90,7 +91,7 @@ def test_event_detail_supports_legacy_message_schema(tmp_path, monkeypatch):
     database = tmp_path / 'legacy-events.db'
     db = sqlite3.connect(database)
     db.executescript("""
-        CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL);
+        CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, status TEXT DEFAULT 'active', password TEXT DEFAULT 'x');
         CREATE TABLE events (
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT, location TEXT,
             event_date TEXT NOT NULL, event_time TEXT, event_type TEXT, signup_enabled INTEGER,
@@ -103,7 +104,7 @@ def test_event_detail_supports_legacy_message_schema(tmp_path, monkeypatch):
             message TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
-    db.execute("INSERT INTO members VALUES (1, 'Legacy Member', 'member')")
+    db.execute("INSERT INTO members (id,name,role) VALUES (1, 'Legacy Member', 'member')")
     db.execute("INSERT INTO events VALUES (1, 'Academy Graduation', 'Details', 'Station 31', '2026-09-11', '10:00', 'member', 1, 'member_portal', NULL)")
     db.execute("INSERT INTO event_messages (event_id, member_id, message) VALUES (1, 1, 'Legacy message works')")
     db.commit()
@@ -112,6 +113,7 @@ def test_event_detail_supports_legacy_message_schema(tmp_path, monkeypatch):
 
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(user_id=1, username='Legacy Member', role='member', status='active')
 
     response = client.get('/members/events/1')

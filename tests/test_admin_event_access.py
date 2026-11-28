@@ -23,6 +23,7 @@ def _build_admin_database(path, role):
             email TEXT NOT NULL,
             role TEXT NOT NULL,
             status TEXT NOT NULL,
+            password TEXT DEFAULT 'x',
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             linked_member_id INTEGER,
             profile_photo TEXT,
@@ -111,6 +112,7 @@ def _logged_in_client(database, monkeypatch, session_role='member'):
     monkeypatch.setattr(union_app, 'get_db', _database_factory(database))
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(
             user_id=1,
             username='Promoted User',
@@ -148,7 +150,7 @@ def test_current_role_does_not_modify_session(tmp_path, monkeypatch):
             user_id=1,
             role='admin',
             member_role='admin',
-            user_type='member',
+            user_type='member', status='active', password_version=union_app.session_password_version('x'),
         )
         union_app.session.modified = False
 

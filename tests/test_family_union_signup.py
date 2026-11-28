@@ -11,7 +11,7 @@ def setup_app(tmp_path, monkeypatch):
     path = tmp_path / 'events.db'
     db = sqlite3.connect(path)
     db.executescript('''
-        CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, role TEXT, status TEXT);
+        CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, role TEXT, status TEXT, password TEXT DEFAULT 'x');
         CREATE TABLE events (id INTEGER PRIMARY KEY, title TEXT, description TEXT, location TEXT,
             event_date TEXT, event_time TEXT, event_type TEXT, signup_enabled INTEGER,
             visibility TEXT, supplies TEXT);
@@ -22,9 +22,9 @@ def setup_app(tmp_path, monkeypatch):
             content TEXT, created_at TEXT);
         CREATE TABLE family_community_events (id INTEGER PRIMARY KEY, event_date TEXT);
         CREATE TABLE family_event_rsvps (id INTEGER PRIMARY KEY, event_id INTEGER, user_type TEXT, user_id INTEGER);
-        INSERT INTO members VALUES (1, 'Firefighter', 'member', 'active');
-        INSERT INTO members VALUES (2, 'Spouse', 'family', 'active');
-        INSERT INTO members VALUES (3, 'Suspended', 'family', 'suspended');
+        INSERT INTO members (id,name,role,status) VALUES (1, 'Firefighter', 'member', 'active');
+        INSERT INTO members (id,name,role,status) VALUES (2, 'Spouse', 'family', 'active');
+        INSERT INTO members (id,name,role,status) VALUES (3, 'Suspended', 'family', 'suspended');
         INSERT INTO events VALUES (1, 'Shared event', 'Details', 'Park', '2099-01-01', '10:00', 'member', 1, 'member_portal,family_section', NULL);
         INSERT INTO events VALUES (2, 'Member secret', '', 'Station', '2099-01-01', '', 'member', 1, 'member_portal', NULL);
         INSERT INTO events VALUES (3, 'Closed signup', '', 'Park', '2099-01-01', '', 'member', 0, 'family_section', NULL);
@@ -46,6 +46,7 @@ def setup_app(tmp_path, monkeypatch):
 
 def login(client, user_id=2):
     with client.session_transaction() as session:
+        session['password_version'] = union_app.session_password_version('x')
         session.update(user_id=user_id, username='Test', role='family', status='active')
 
 

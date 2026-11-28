@@ -5,6 +5,8 @@ import pytest
 import app as union_app
 
 
+CURRENT_ROLE = ['member']
+
 class Rows:
     def __init__(self, rows):
         self.rows = rows
@@ -19,8 +21,11 @@ class Rows:
 class Db:
     def __init__(self, docs):
         self.docs = docs
+        self.role = CURRENT_ROLE[0]
 
     def execute(self, query, params=()):
+        if 'SELECT role, status, password FROM members' in query:
+            return Rows([dict(role=self.role, status='active', password='x')])
         if 'member_documents' not in query:
             return Rows([])
         return Rows([d for d in self.docs if not params or d['id'] == params[0]])
@@ -48,7 +53,9 @@ def setup_preview(tmp_path, monkeypatch):
 
 
 def member(client, role='member'):
+    CURRENT_ROLE[0] = role
     with client.session_transaction() as session:
+        session['password_version'] = union_app.session_password_version('x')
         session.update(user_id=1, role=role, username='Test')
 
 

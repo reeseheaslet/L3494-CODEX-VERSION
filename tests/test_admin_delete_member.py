@@ -21,11 +21,13 @@ def deletion_client(tmp_path, monkeypatch):
     monkeypatch.setitem(union_app.app.config, 'WTF_CSRF_ENABLED', False)
     monkeypatch.setitem(union_app.app.config, 'TESTING', True)
     with connect() as db:
+        db.execute("INSERT INTO members (id,name,email,password,role,status) VALUES (1000,'Admin','admin@example.test','x','super_admin','active')")
         db.execute("INSERT INTO members (id, name, email, password, role, status) VALUES (1001, 'Delete me', 'delete@example.test', 'x', 'member', 'active')")
         db.execute("INSERT INTO members (id, name, email, password, role, status, linked_member_id) VALUES (1002, 'Family', 'family@example.test', 'x', 'family', 'active', 1001)")
         db.execute("INSERT INTO photo_comments (photo_id, photo_type, commenter_id, comment) VALUES (1, 'family', 1001, 'Test')")
     client = union_app.app.test_client()
     with client.session_transaction() as session:
+        session['password_version'] = union_app.session_password_version('x')
         session.update(user_id=1000, role='super_admin')
     return client, connect
 

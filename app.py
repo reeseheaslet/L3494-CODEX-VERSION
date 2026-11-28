@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import sqlite3
 import uuid
 import smtplib
 import threading
@@ -345,7 +346,10 @@ def refresh_authenticated_member_role():
             session.clear()
             return
         role = member['role']
-        session.update(role=role, member_role=role, user_type='family' if role == 'family' else 'member', status=member['status'])
+        values = dict(role=role, member_role=role, user_type='family' if role == 'family' else 'member', status=member['status'])
+        for key, value in values.items():
+            if session.get(key) != value:
+                session[key] = value
     except Exception:
         session.clear()
         abort(503)
@@ -384,6 +388,22 @@ def guard_discussion_targets():
                 abort(403)
     finally:
         db.close()
+
+def remove_private_and_legacy(relative):
+    # Database filenames are not trusted paths; only allowed relative roots are accepted.
+    from werkzeug.utils import safe_join
+    prefixes = ('documents/', 'images/family/', 'images/members/', 'images/profiles/', 'images/discussion_attachments/')
+    if not any(relative.startswith(prefix) for prefix in prefixes):
+        raise ValueError('invalid private file path')
+    for root in (PRIVATE_STORAGE, os.path.join(app.root_path, 'static')):
+        path = safe_join(root, relative)
+        if path is None:
+            raise ValueError('invalid private file path')
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
 
 @app.before_request
 def protect_private_static():
@@ -429,6 +449,8 @@ def security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    response.headers.setdefault('Content-Security-Policy', "base-uri 'self'; object-src 'none'; frame-ancestors 'self'")
+    response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000')
     return response
 
 def get_member_role():
@@ -587,24 +609,44 @@ def events():
 
     return render_template('events.html', events=[dict(e) for e in public_events])
 
-# Per-worker, per-IP throttling; production should additionally enforce a shared upstream limit.
-_login_attempts = {}
-_login_attempts_lock = threading.Lock()
+# Shared across workers on this host. Keyed digests avoid storing account addresses or IPs.
+def auth_attempt_allowed(scope, identity, limit, period=300):
+    directory = os.path.join(app.instance_path, 'security')
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, 'auth-throttle.sqlite')
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    key = hmac.new(app.secret_key.encode(), (scope + '\0' + identity).encode(), hashlib.sha256).hexdigest()
+    db = sqlite3.connect(path, timeout=5)
+    try:
+        db.execute('CREATE TABLE IF NOT EXISTS attempts (key TEXT NOT NULL, at REAL NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS attempts_key_at ON attempts(key, at)')
+        db.execute('BEGIN IMMEDIATE')
+        now = time.time()
+        db.execute('DELETE FROM attempts WHERE at < ?', (now - period,))
+        count = db.execute('SELECT COUNT(*) FROM attempts WHERE key=?', (key,)).fetchone()[0]
+        if count >= limit:
+            db.commit()
+            return False
+        db.execute('INSERT INTO attempts VALUES (?,?)', (key, now))
+        db.commit()
+        return True
+    finally:
+        db.close()
+
+
+def throttle_identity(value):
+    # Do not trust arbitrary forwarded-IP headers; pair the peer with the account/token
+    # to avoid locking out unrelated users behind the same proxy.
+    return (request.remote_addr or 'unknown') + '\0' + value
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
-        now = time.monotonic()
-        client_ip = request.remote_addr or 'unknown'
-        with _login_attempts_lock:
-            recent = [t for t in _login_attempts.get(client_ip, ()) if now - t < 300]
-            if len(recent) >= 20:
-                return 'Too many login attempts. Please try again later.', 429
-            recent.append(now)
-            _login_attempts[client_ip] = recent
-            if len(_login_attempts) > 10000:
-                _login_attempts.clear()
-                _login_attempts[client_ip] = recent
         email = request.form.get('email', '').strip().lower()
+        if not auth_attempt_allowed('login', throttle_identity(email), 20):
+            return 'Too many login attempts. Please try again later.', 429
         password = request.form.get('password', '').strip()
         db = get_db()
         user = db.execute("SELECT * FROM members WHERE LOWER(email)=?", (email,)).fetchone()
@@ -615,7 +657,8 @@ def login():
                 password_ok = check_password_hash(user['password'], password)
             except Exception:
                 password_ok = False
-            if not password_ok and user['password'] == password:
+            if (not password_ok and user['password'] == password
+                    and not user['password'].startswith(('scrypt:', 'pbkdf2:'))):
                 # Plaintext match — upgrade to hashed
                 password_ok = True
                 db2 = get_db()
@@ -632,7 +675,7 @@ def login():
             session.clear()
             session.permanent = True
             session['user_id'] = user['id']
-            session['password_version'] = session_password_version(upgraded_hash if user['password'] == password else user['password'])
+            session['password_version'] = session_password_version(upgraded_hash if 'upgraded_hash' in locals() else user['password'])
             session['username'] = user['name']
             session['role'] = user['role']
             session['member_role'] = user['role']
@@ -653,6 +696,8 @@ def login():
 def forgot_password():
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
+        if not auth_attempt_allowed('forgot', throttle_identity(email), 5):
+            return 'Too many requests. Please try again later.', 429
         db = get_db()
         user = db.execute("SELECT * FROM members WHERE LOWER(email)=?", (email,)).fetchone()
         if user:
@@ -690,6 +735,8 @@ def forgot_password():
 
 @app.route('/reset-password/<token>', methods=['GET', 'POST'])
 def reset_password(token):
+    if request.method == 'POST' and not auth_attempt_allowed('reset', throttle_identity(token), 10):
+        return 'Too many requests. Please try again later.', 429
     db = get_db()
     if request.method == 'POST':
         db.execute('BEGIN IMMEDIATE')
@@ -706,9 +753,11 @@ def reset_password(token):
         password = request.form.get('password', '').strip()
         password_confirm = request.form.get('password_confirm', '').strip()
         if not password or len(password) < 6:
+            db.close()
             flash('Password must be at least 6 characters.', 'error')
             return render_template('reset_password.html', token=token)
         if password != password_confirm:
+            db.close()
             flash('Passwords do not match.', 'error')
             return render_template('reset_password.html', token=token)
         db.execute("UPDATE members SET password=? WHERE id=?",
@@ -2357,10 +2406,7 @@ def family_photo_delete(photo_id):
         return redirect(url_for('family_photos'))
     
     # Delete file from disk
-    try:
-        os.remove(os.path.join(UPLOAD_FOLDER, photo['filename']))
-    except FileNotFoundError:
-        pass
+    remove_private_and_legacy('images/family/' + photo['filename'])
     
     # Delete from database
     db.execute("DELETE FROM family_photos WHERE id = ?", (photo_id,))
@@ -2605,10 +2651,7 @@ def member_photo_delete(photo_id):
         return redirect(url_for('member_photos_page'))
     
     # Delete file from disk
-    try:
-        os.remove(os.path.join(MEMBER_UPLOAD_FOLDER, photo['filename']))
-    except FileNotFoundError:
-        pass
+    remove_private_and_legacy('images/members/' + photo['filename'])
     
     # Delete from database
     db.execute("DELETE FROM member_photos WHERE id = ?", (photo_id,))
@@ -2734,8 +2777,8 @@ def member_request_new_album():
 def _delete_album_with_photos(db, album_table, photo_table, upload_folder, album_id):
     photos = db.execute(f"SELECT filename FROM {photo_table} WHERE album_id=?", (album_id,)).fetchall()
     for photo in photos:
-        try: os.remove(os.path.join(upload_folder, photo['filename']))
-        except FileNotFoundError: pass
+        prefix = 'images/family/' if photo_table == 'family_photos' else 'images/members/'
+        remove_private_and_legacy(prefix + photo['filename'])
     db.execute("DELETE FROM photo_comments WHERE photo_type=? AND photo_id IN (SELECT id FROM %s WHERE album_id=?)" % photo_table,
                ('family' if photo_table == 'family_photos' else 'member', album_id))
     db.execute(f"DELETE FROM {photo_table} WHERE album_id=?", (album_id,))
@@ -2939,10 +2982,7 @@ def admin_delete_member_album():
     # Delete all photos in the album first
     photos = db.execute("SELECT filename FROM member_photos WHERE album_id = ?", (album_id,)).fetchall()
     for photo in photos:
-        try:
-            os.remove(os.path.join(MEMBER_UPLOAD_FOLDER, photo['filename']))
-        except FileNotFoundError:
-            pass
+        remove_private_and_legacy('images/members/' + photo['filename'])
     
     db.execute("DELETE FROM member_photos WHERE album_id = ?", (album_id,))
     db.execute("DELETE FROM member_photo_albums WHERE id = ?", (album_id,))
@@ -4837,8 +4877,7 @@ def delete_document(doc_id):
     if not document or not (is_admin() or document['added_by'] == get_member_id()):
         db.close(); flash('You can only delete documents you added.', 'error'); return redirect(url_for('member_documents'))
     if document['url'].startswith('/static/documents/'):
-        try: os.remove(os.path.join(PRIVATE_STORAGE, document['url'][len('/static/'):]))
-        except FileNotFoundError: pass
+        remove_private_and_legacy(document['url'][len('/static/'):])
     db.execute("DELETE FROM member_documents WHERE id = ?", (doc_id,))
     db.commit()
     db.close()

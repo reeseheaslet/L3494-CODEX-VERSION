@@ -22,7 +22,7 @@ def _build_members_database(path):
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
             role TEXT NOT NULL,
-            status TEXT NOT NULL
+            status TEXT NOT NULL, password TEXT DEFAULT 'x'
         );
         INSERT INTO members (id, name, role, status)
         VALUES
@@ -43,6 +43,7 @@ def fireground_client(tmp_path, monkeypatch):
 
 def _login(client, user_id, role):
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(
             user_id=user_id,
             username='Test User',

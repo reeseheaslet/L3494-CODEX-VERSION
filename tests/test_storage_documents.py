@@ -36,6 +36,7 @@ def test_documents_page_has_no_external_url_option(monkeypatch):
     monkeypatch.setattr(union_app, "get_db", lambda: _FakeDb([]))
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(user_id=1, username="Member", role="member", status="active")
     response = client.get("/members/documents")
     assert response.status_code == 200
@@ -60,6 +61,7 @@ def test_union_meeting_minutes_page_is_member_only_and_lists_minutes(monkeypatch
     monkeypatch.setattr(union_app, "get_db", lambda: _FakeDb(minutes))
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(user_id=1, username="Member", role="member", status="active")
 
     response = client.get("/members/documents/union-meeting-minutes")
@@ -80,6 +82,7 @@ def test_legacy_document_url_remains_viewable(monkeypatch):
     monkeypatch.setattr(union_app, "get_db", lambda: _FakeDb(legacy))
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(user_id=1, username="Member", role="member", status="active")
     response = client.get("/members/documents")
     assert response.status_code == 200
@@ -87,10 +90,12 @@ def test_legacy_document_url_remains_viewable(monkeypatch):
 
 
 def test_document_add_rejects_url_only_submission(monkeypatch):
+    monkeypatch.setattr(union_app, 'get_db', lambda: _FakeDb([]))
     monkeypatch.setitem(union_app.app.config, "WTF_CSRF_ENABLED", False)
     monkeypatch.setattr(union_app, "require_member_access", lambda: True)
     client = union_app.app.test_client()
     with client.session_transaction() as member_session:
+        member_session['password_version'] = union_app.session_password_version('x')
         member_session.update(user_id=1, username="Member", role="member", status="active")
     response = client.post(
         "/members/documents/add",
@@ -109,12 +114,17 @@ class _FakeRows:
     def fetchall(self):
         return self.rows
 
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
 
 class _FakeDb:
     def __init__(self, rows):
         self.rows = rows
 
     def execute(self, *args, **kwargs):
+        if 'SELECT role, status, password FROM members' in args[0]:
+            return _FakeRows([dict(role='member', status='active', password='x')])
         return _FakeRows(self.rows)
 
     def close(self):
