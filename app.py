@@ -16,6 +16,7 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
+from PIL import Image, UnidentifiedImageError
 from urllib.parse import urlparse
 from db import get_db, init_db
 import firebase_admin
@@ -139,6 +140,32 @@ FIREGROUND_STUDIO_FILES = frozenset({
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def _validated_photo(file):
+    """Decode image content and generate an unguessable collision-resistant name."""
+    if not file or not allowed_file(file.filename):
+        raise ValueError('Only JPG, PNG, and GIF files are allowed.')
+    try:
+        with Image.open(file.stream) as image:
+            image_format = image.format
+            image.load()
+        if image_format not in ('JPEG', 'PNG', 'GIF'):
+            raise ValueError('Only JPG, PNG, and GIF files are allowed.')
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError('The photo could not be decoded.') from exc
+    finally:
+        file.stream.seek(0)
+    return uuid.uuid4().hex + {'JPEG': '.jpg', 'PNG': '.png', 'GIF': '.gif'}[image_format]
+
+
+def _remove_owned_photo(folder, filename):
+    if filename and filename == os.path.basename(filename):
+        try:
+            os.remove(os.path.join(folder, filename))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            app.logger.exception('Could not remove photo file')
 
 def valid_http_url(value):
     try:
@@ -2169,32 +2196,27 @@ def family_photos_upload():
         flash('Only JPG, PNG, and GIF files are allowed.', 'error')
         return redirect(url_for('family_photos'))
     
-    # Validate album_id
     try:
-        album_id = int(album_id)
-    except (ValueError, TypeError):
-        album_id = 1
-    
-    # Create upload folder if it doesn't exist
+        album_id = int(album_id) if album_id else None
+        filename = _validated_photo(file)
+    except (ValueError, TypeError) as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('family_photos'))
+
     os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-    
-    # Save file with secure filename
-    filename = secure_filename(file.filename)
-    # Add timestamp to filename to avoid collisions
-    import time
-    filename = f"{int(time.time())}_{filename}"
-    
+    saved = False
+    committed = False
+    db = get_db()
     try:
-        file.save(os.path.join(UPLOAD_FOLDER, filename))
-        
-        # Save photo record to database with status='pending'
-        db = get_db()
-        db.execute("""
-            INSERT INTO family_photos (uploader_id, filename, caption, album_id, status)
-            VALUES (?, ?, ?, ?, 'approved')
-        """, (get_member_id(), filename, caption if caption else None, album_id))
-        db.commit()
-        
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if album_id is not None and not db.execute("SELECT 1 FROM photo_albums WHERE id=? AND status='approved'", (album_id,)).fetchone():
+                raise ValueError('Album not found.')
+            file.save(os.path.join(UPLOAD_FOLDER, filename))
+            saved = True
+            db.execute("INSERT INTO family_photos (uploader_id, filename, caption, album_id, status) VALUES (?, ?, ?, ?, 'approved')", (get_member_id(), filename, caption or None, album_id))
+        committed = True
+
         # Send admin notification email about pending photo
         try:
             uploader_name = session.get('username', 'A family member')
@@ -2220,13 +2242,15 @@ def family_photos_upload():
             # Don't block the upload if email fails
             print(f"[WARNING] Failed to send admin notification for photo upload: {str(e)}")
         
-        db.close()
-        
         flash('Photo published!', 'success')
         return redirect(url_for('family_photos'))
     except Exception as e:
+        if saved and not committed:
+            _remove_owned_photo(UPLOAD_FOLDER, filename)
         flash('An error occurred while uploading the photo. Please try again.', 'error')
         return redirect(url_for('family_photos'))
+    finally:
+        db.close()
 
 @app.route('/family/photos/albums')
 def family_photo_albums():
@@ -2498,33 +2522,27 @@ def member_photos_upload():
         flash('Only JPG, PNG, and GIF files are allowed.', 'error')
         return redirect(url_for('member_photos_page'))
     
-    # Validate album_id if provided
-    if album_id:
-        try:
-            album_id = int(album_id)
-        except (ValueError, TypeError):
-            album_id = None
-    
-    # Create upload folder if it doesn't exist
-    os.makedirs(MEMBER_UPLOAD_FOLDER, exist_ok=True)
-    
-    # Save file with secure filename
-    filename = secure_filename(file.filename)
-    # Add timestamp to filename to avoid collisions
-    import time
-    filename = f"{int(time.time())}_{filename}"
-    
     try:
-        file.save(os.path.join(MEMBER_UPLOAD_FOLDER, filename))
-        
-        # Save photo record to database with status='pending'
-        db = get_db()
-        db.execute("""
-            INSERT INTO member_photos (uploader_id, filename, caption, album_id, status)
-            VALUES (?, ?, ?, ?, 'approved')
-        """, (get_member_id(), filename, caption if caption else None, album_id))
-        db.commit()
-        
+        album_id = int(album_id) if album_id else None
+        filename = _validated_photo(file)
+    except (ValueError, TypeError) as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('member_photos_page'))
+
+    os.makedirs(MEMBER_UPLOAD_FOLDER, exist_ok=True)
+    saved = False
+    committed = False
+    db = get_db()
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if album_id is not None and not db.execute("SELECT 1 FROM member_photo_albums WHERE id=? AND status='approved'", (album_id,)).fetchone():
+                raise ValueError('Album not found.')
+            file.save(os.path.join(MEMBER_UPLOAD_FOLDER, filename))
+            saved = True
+            db.execute("INSERT INTO member_photos (uploader_id, filename, caption, album_id, status) VALUES (?, ?, ?, ?, 'approved')", (get_member_id(), filename, caption or None, album_id))
+        committed = True
+
         # Send admin notification email about pending photo
         try:
             uploader_name = session.get('username', 'A member')
@@ -2550,13 +2568,15 @@ def member_photos_upload():
             # Don't block the upload if email fails
             print(f"[WARNING] Failed to send admin notification for member photo upload: {str(e)}")
         
-        db.close()
-        
         flash('Photo published!', 'success')
         return redirect(url_for('member_photos_page'))
     except Exception as e:
+        if saved and not committed:
+            _remove_owned_photo(MEMBER_UPLOAD_FOLDER, filename)
         flash('An error occurred while uploading the photo. Please try again.', 'error')
         return redirect(url_for('member_photos_page'))
+    finally:
+        db.close()
 
 @app.route('/members/photos/<int:photo_id>/delete', methods=['POST'])
 def member_photo_delete(photo_id):
@@ -2956,31 +2976,35 @@ def upload_profile_photo():
         flash('Only JPG, PNG, and GIF files are allowed.', 'error')
         return redirect(request.referrer or url_for('family_home'))
     
-    # Create upload folder if it doesn't exist
-    os.makedirs(PROFILE_PHOTO_FOLDER, exist_ok=True)
-    
-    # Save file with secure filename
-    filename = secure_filename(file.filename)
-    # Add member_id and timestamp to filename to avoid collisions
-    import time
-    filename = f"{get_member_id()}_{int(time.time())}_{filename}"
-    
     try:
-        file.save(os.path.join(PROFILE_PHOTO_FOLDER, filename))
-        
-        # Update member's profile_photo in database
-        db = get_db()
-        db.execute("""
-            UPDATE members SET profile_photo = ? WHERE id = ?
-        """, (filename, get_member_id()))
-        db.commit()
-        db.close()
-        
+        filename = _validated_photo(file)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(request.referrer or url_for('family_home'))
+    os.makedirs(PROFILE_PHOTO_FOLDER, exist_ok=True)
+    saved = False
+    committed = False
+    db = get_db()
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            member = db.execute('SELECT profile_photo FROM members WHERE id=?', (get_member_id(),)).fetchone()
+            if not member:
+                raise ValueError('Member not found')
+            old_filename = member['profile_photo']
+            file.save(os.path.join(PROFILE_PHOTO_FOLDER, filename))
+            saved = True
+            db.execute('UPDATE members SET profile_photo=? WHERE id=?', (filename, get_member_id()))
+        committed = True
+        _remove_owned_photo(PROFILE_PHOTO_FOLDER, old_filename)
         flash('Profile photo updated successfully!', 'success')
-        return redirect(request.referrer or url_for('family_home'))
-    except Exception as e:
+    except Exception:
+        if saved and not committed:
+            _remove_owned_photo(PROFILE_PHOTO_FOLDER, filename)
         flash('An error occurred while uploading the photo. Please try again.', 'error')
-        return redirect(request.referrer or url_for('family_home'))
+    finally:
+        db.close()
+    return redirect(request.referrer or url_for('family_home'))
 
 def format_member_chat_message(row):
     """Shape a member chat row for browser polling."""

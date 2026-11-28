@@ -86,3 +86,30 @@ def test_legacy_community_schema_migration_idempotent(setup, monkeypatch):
     union_app.run_migrations()
     with connect() as db:
         assert db.execute("SELECT created_by_type FROM family_community_events WHERE title='Old'").fetchone()[0] == 'family'
+
+
+def test_photo_upload_validates_content_and_cleans_failed_insert(setup, tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    client, connect = setup
+    folder = tmp_path / 'photos'
+    monkeypatch.setattr(union_app, 'MEMBER_UPLOAD_FOLDER', str(folder))
+    monkeypatch.setattr(union_app, 'send_email', lambda *args: None)
+    with connect() as db:
+        db.execute("INSERT INTO member_photo_albums (id,name,status) VALUES (17,'Album','approved')")
+    def photo():
+        data = io.BytesIO()
+        Image.new('RGB', (2, 2)).save(data, 'PNG')
+        data.seek(0)
+        return data
+    client.post('/members/photos/upload', data={'album_id':'17', 'photo':(io.BytesIO(b'not an image'), 'bad.png')})
+    assert not folder.exists() or not list(folder.iterdir())
+    for _ in range(2):
+        client.post('/members/photos/upload', data={'album_id':'17', 'photo':(photo(), 'same.png')})
+    files = list(folder.iterdir())
+    assert len(files) == 2 and files[0].name != files[1].name
+    with connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM member_photos').fetchone()[0] == 2
+        db.execute("CREATE TRIGGER fail_upload BEFORE INSERT ON member_photos BEGIN SELECT RAISE(ABORT, 'test'); END")
+    client.post('/members/photos/upload', data={'album_id':'17', 'photo':(photo(), 'same.png')})
+    assert len(list(folder.iterdir())) == 2
