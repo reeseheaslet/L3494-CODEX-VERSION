@@ -131,6 +131,7 @@ def test_shared_throttle_and_security_headers(tmp_path, monkeypatch):
     assert result.headers['Strict-Transport-Security'] == 'max-age=31536000'
     assert "object-src 'none'" in result.headers['Content-Security-Policy']
     assert site.app.config['SESSION_COOKIE_SECURE'] and site.app.config['SESSION_COOKIE_SAMESITE'] == 'Lax'
+    assert site.app.permanent_session_lifetime.total_seconds() == 30 * 24 * 60 * 60
 
 
 def test_legacy_plaintext_login_upgrades_but_hash_is_not_a_password(tmp_path, monkeypatch):
@@ -183,3 +184,34 @@ def test_auth_endpoint_throttles_are_shared_and_isolated_per_identity(tmp_path, 
     for i in range(10):
         assert (a if i % 2 else b).post('/reset-password/not-a-token', data={'password':'anything'}).status_code == 302
     assert a.post('/reset-password/not-a-token', data={'password':'anything'}).status_code == 429
+
+
+def test_static_aliases_and_symlinks_never_bypass_private_policies(tmp_path, monkeypatch):
+    connect, password = security_db(tmp_path, monkeypatch)
+    static = tmp_path / 'static'
+    documents = static / 'documents'
+    family = static / 'images' / 'family'
+    documents.mkdir(parents=True)
+    family.mkdir(parents=True)
+    (static / 'icons').mkdir()
+    (static / 'icons' / 'public.txt').write_text('public')
+    (documents / 'secret.pdf').write_bytes(b'secret doc')
+    (family / 'pending.jpg').write_bytes(b'pending photo')
+    with connect() as db:
+        db.execute("INSERT INTO family_photos(uploader_id,filename,status) VALUES(101,'pending.jpg','pending')")
+    monkeypatch.setattr(site.app, 'root_path', str(tmp_path))
+    monkeypatch.setattr(site.app, 'static_folder', str(static))
+    monkeypatch.setattr(site, 'PRIVATE_STORAGE', str(tmp_path / 'private'))
+    client = site.app.test_client()
+    assert client.get('/static/icons/public.txt').data == b'public'
+    assert client.get('/static/documents/secret.pdf').status_code == 401
+    for alias in ('/static/icons/%2e%2e/documents/secret.pdf', '/static/icons/%2E%2E%2Fdocuments/secret.pdf'):
+        assert client.get(alias).status_code == 404
+    set_user(client, 102, 'member', password)
+    assert client.get('/static/images/family/pending.jpg').status_code == 404
+    assert client.get('/static/documents/%2e%2e/images/family/pending.jpg').status_code == 404
+    assert client.get('/static/documents/secret.pdf').data == b'secret doc'
+    (static / 'icons' / 'secret.pdf').symlink_to(documents / 'secret.pdf')
+    assert client.get('/static/icons/secret.pdf').status_code == 404
+    (family / 'linked.jpg').symlink_to(documents / 'secret.pdf')
+    assert client.get('/static/images/family/linked.jpg').status_code == 404

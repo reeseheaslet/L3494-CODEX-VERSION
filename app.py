@@ -112,7 +112,7 @@ def inject_next_meeting():
     except Exception:
         return {'next_gm_meeting': None}
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
-app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=365)
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 
 # Email configuration — Gmail SMTP
 SMTP_HOST = os.environ.get('SMTP_HOST', 'smtp.gmail.com')
@@ -422,8 +422,27 @@ def protect_private_static():
     if not path.startswith('/static/'):
         return
     relative = path[len('/static/'):]
+    # Reject aliases before choosing a policy. Flask has already URL-decoded the
+    # request path; never normalize away dot segments and then trust the original
+    # prefix. This applies to public paths too, which might alias private files.
+    parts = relative.split('/')
+    if any(part in ('', '.', '..') for part in parts) or '\\' in relative:
+        abort(404)
+    def safe_static_path(root):
+        root = os.path.abspath(root)
+        current = root
+        for part in parts:
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                abort(404)
+        if os.path.commonpath((os.path.realpath(root), os.path.realpath(current))) != os.path.realpath(root):
+            abort(404)
+    # Do not allow public static symlinks to point into protected storage either.
+    safe_static_path(app.static_folder)
     if not any(relative.startswith(prefix) for prefix in prefixes):
         return
+    safe_static_path(PRIVATE_STORAGE)
+    safe_static_path(os.path.join(app.root_path, 'static'))
     if not session.get('user_id'):
         abort(401)
     if relative.startswith(('documents/', 'images/members/')) and session.get('role') == 'family':
