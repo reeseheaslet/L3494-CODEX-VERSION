@@ -109,7 +109,7 @@ SMTP_PORT = int(os.environ.get('SMTP_PORT', '587'))
 SMTP_USER = os.environ.get('SMTP_USER', '')
 SMTP_PASSWORD = os.environ.get('SMTP_PASSWORD', '')
 SMTP_FROM = os.environ.get('SMTP_FROM', '')
-BASE_URL = os.environ.get('BASE_URL', 'https://local3494.pythonanywhere.com')
+BASE_URL = os.environ.get('BASE_URL', 'https://www.local3494.org')
 
 AGENTS_STATUS_FILE = "/home/reese/.openclaw/workspace/agents_status.json"
 ALLOWED_EXTENSIONS = {'jpg', 'jpeg', 'png', 'gif'}
