@@ -999,73 +999,61 @@ def store():
 
     return render_template('store.html', items=items_list)
 
-@app.route('/store/order', methods=['POST'])
-def store_order():
+def _submit_store_order(store_type, destination):
     name = request.form.get('name', '').strip()
     email = request.form.get('email', '').strip()
     phone = request.form.get('phone', '').strip()
     payment_method = request.form.get('payment_method', '').strip()
-
-    items_json = request.form.get('items_json', '[]')
     try:
-        items = json.loads(items_json)
-    except:
-        flash('Error processing order. Please try again.', 'error')
-        return redirect(url_for('store'))
+        items = json.loads(request.form.get('items_json', '[]'))
+        if not name or not email or payment_method not in ('venmo', 'zelle'):
+            raise ValueError('Please fill in all required fields and select a valid payment method.')
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ValueError('Your order must contain between 1 and 100 items.')
+        db = get_db()
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                lines = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError('Invalid order item.')
+                    item_id, quantity, size = item.get('item_id'), item.get('quantity'), item.get('size')
+                    if isinstance(item_id, str) and item_id.isascii() and item_id.isdigit():
+                        item_id = int(item_id)
+                    if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id <= 0:
+                        raise ValueError('Invalid item.')
+                    if isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 100:
+                        raise ValueError('Quantity must be between 1 and 100.')
+                    detail = db.execute("SELECT * FROM store_items WHERE id=? AND active=1" + (" AND store_type='public'" if store_type == 'public' else ''), (item_id,)).fetchone()
+                    if not detail:
+                        raise ValueError('An item is no longer available.')
+                    sizes = json.loads(detail['sizes']) if detail['sizes'] else []
+                    if not isinstance(sizes, list) or (sizes and size not in sizes) or (not sizes and size not in (None, '')):
+                        raise ValueError('Invalid size for an item.')
+                    lines.append((detail, size or None, quantity))
+                order_ids = []
+                for detail, size, quantity in lines:
+                    cursor = db.execute("""INSERT INTO store_orders
+                        (item_id, item_name, size, quantity, price, customer_name, customer_email, customer_phone, payment_method, order_status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+                        (detail['id'], detail['name'], size, quantity, detail['price'] * quantity, name, email, phone, payment_method))
+                    order_ids.append(cursor.lastrowid)
+                persisted = [db.execute('SELECT * FROM store_orders WHERE id=?', (order_id,)).fetchone() for order_id in order_ids]
+                confirmation = [{'name': row['item_name'], 'size': row['size'], 'quantity': row['quantity'], 'price': row['price'] / row['quantity']} for row in persisted]
+                total = sum(row['price'] for row in persisted)
+        finally:
+            db.close()
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        flash(str(exc) or 'Error processing order.', 'error')
+        return redirect(url_for(destination))
+    return render_template('store_confirmation.html', name=name, email=email, phone=phone,
+        payment_method=payment_method, items=confirmation, total=total, order_ids=order_ids,
+        pickup_location='Station 31' if store_type == 'member' else None)
 
-    if not name or not email or not payment_method:
-        flash('Please fill in all required fields.', 'error')
-        return redirect(url_for('store'))
-
-    if not items:
-        flash('Your order is empty.', 'error')
-        return redirect(url_for('store'))
-
-    db = get_db()
-    order_ids = []
-    total = 0
-
-    for item in items:
-        item_id = item.get('item_id')
-        size = item.get('size')
-        quantity = item.get('quantity', 1)
-        
-        # Fetch item details
-        item_detail = db.execute("SELECT * FROM store_items WHERE id=? AND store_type='public' AND active=1", (item_id,)).fetchone()
-        if not item_detail:
-            continue
-        
-        price_per = item_detail['price']
-        total_price = price_per * quantity
-        total += total_price
-        
-        # Insert order record
-        db.execute("""
-            INSERT INTO store_orders (item_id, item_name, size, quantity, price, customer_name, customer_email, customer_phone, payment_method, order_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (item_id, item_detail['name'], size, quantity, total_price, name, email, phone, payment_method, 'pending'))
-        db.commit()
-        
-        # Get the inserted order ID
-        cursor = db.execute("SELECT last_insert_rowid()")
-        order_id = cursor.fetchone()[0]
-        order_ids.append(order_id)
-
-    db.close()
-    
-    if not order_ids:
-        flash('Error creating order. Please try again.', 'error')
-        return redirect(url_for('store'))
-    
-    # Render confirmation
-    return render_template('store_confirmation.html', 
-        name=name, 
-        email=email, 
-        phone=phone, 
-        payment_method=payment_method, 
-        items=items, 
-        total=total, 
-        order_ids=order_ids)
+@app.route('/store/order', methods=['POST'])
+def store_order():
+    return _submit_store_order('public', 'store')
 
 @app.route('/gallery')
 def gallery():
@@ -1724,6 +1712,16 @@ def family_union_event_cancel(event_id):
     flash('Your signup has been cancelled.', 'success')
     return redirect(url_for('family_events'))
 
+def _valid_event_datetime(event_date, event_time):
+    try:
+        if len(event_date) != 10 or date.fromisoformat(event_date).isoformat() != event_date:
+            return False
+        if event_time and (len(event_time) != 5 or datetime.strptime(event_time, '%H:%M').strftime('%H:%M') != event_time):
+            return False
+        return True
+    except ValueError:
+        return False
+
 @app.route('/family/events/create', methods=['POST'])
 def family_event_create():
     """Create a community event (family or member)"""
@@ -1745,6 +1743,10 @@ def family_event_create():
     username = session.get('username', 'Unknown')
     user_type = session.get('user_type', 'family')
     
+    if not _valid_event_datetime(event_date, event_time):
+        flash('Enter a valid date and time.', 'error')
+        return redirect(url_for('family_events'))
+
     db = get_db()
     db.execute("""
         INSERT INTO family_community_events 
@@ -1772,25 +1774,22 @@ def family_event_rsvp(event_id):
     username = session.get('username', 'Unknown')
     
     db = get_db()
-    existing = db.execute(
-        "SELECT id FROM family_event_rsvps WHERE event_id = ? AND user_type = ? AND user_id = ?",
-        (event_id, user_type, user_id)
-    ).fetchone()
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM family_community_events WHERE id=?', (event_id,)).fetchone():
+                return jsonify({'error': 'Event not found'}), 404
+            existing = db.execute("SELECT id FROM family_event_rsvps WHERE event_id=? AND user_type=? AND user_id=?", (event_id, user_type, user_id)).fetchone()
+            if existing:
+                db.execute('DELETE FROM family_event_rsvps WHERE id=?', (existing['id'],))
+                action = 'removed'
+            else:
+                db.execute('INSERT INTO family_event_rsvps (event_id, user_type, user_id, user_name) VALUES (?, ?, ?, ?)', (event_id, user_type, user_id, username))
+                action = 'added'
+            count = db.execute('SELECT COUNT(*) FROM family_event_rsvps WHERE event_id=?', (event_id,)).fetchone()[0]
+    finally:
+        db.close()
 
-    if existing:
-        db.execute("DELETE FROM family_event_rsvps WHERE id = ?", (existing['id'],))
-        action = 'removed'
-    else:
-        db.execute(
-            "INSERT INTO family_event_rsvps (event_id, user_type, user_id, user_name) VALUES (?, ?, ?, ?)",
-            (event_id, user_type, user_id, username)
-        )
-        action = 'added'
-    
-    db.commit()
-    count = db.execute("SELECT COUNT(*) as c FROM family_event_rsvps WHERE event_id = ?", (event_id,)).fetchone()['c']
-    db.close()
-    
     return jsonify({'action': action, 'count': count})
 
 @app.route('/family/roster')
@@ -3379,6 +3378,10 @@ def admin_edit_event():
         flash('Please fill in all required fields.', 'error')
         return redirect('/admin?tab=events')
     
+    if not _valid_event_datetime(event_date, event_time):
+        flash('Enter a valid date and time.', 'error')
+        return redirect('/admin?tab=events')
+
     db = get_db()
     db.execute("""
         UPDATE events 
@@ -3435,6 +3438,10 @@ def admin_create_event():
         flash('Please fill in all required fields.', 'error')
         return redirect('/admin?tab=events')
     
+    if not _valid_event_datetime(event_date, event_time):
+        flash('Enter a valid date and time.', 'error')
+        return redirect('/admin?tab=events')
+
     db = get_db()
     db.execute("""
         INSERT INTO events (title, description, location, event_date, event_time, event_type, signup_enabled, visibility, created_by)
@@ -3698,78 +3705,11 @@ def members_store():
 
 @app.route('/members/store/order', methods=['POST'])
 def members_store_order():
-    """Process member store order"""
     if not require_member_access():
         return redirect(url_for('login'))
     if session.get('role') == 'family':
         return redirect(url_for('family_home'))
-    
-    name = request.form.get('name', '').strip()
-    email = request.form.get('email', '').strip()
-    phone = request.form.get('phone', '').strip()
-    payment_method = request.form.get('payment_method', '').strip()
-    
-    items_json = request.form.get('items_json', '[]')
-    try:
-        items = json.loads(items_json)
-    except:
-        flash('Error processing order. Please try again.', 'error')
-        return redirect(url_for('members_store'))
-    
-    if not name or not email or not payment_method:
-        flash('Please fill in all required fields.', 'error')
-        return redirect(url_for('members_store'))
-    
-    if not items:
-        flash('Your order is empty.', 'error')
-        return redirect(url_for('members_store'))
-    
-    db = get_db()
-    order_ids = []
-    total = 0
-    
-    for item in items:
-        item_id = item.get('item_id')
-        size = item.get('size')
-        quantity = item.get('quantity', 1)
-        
-        # Fetch item details
-        item_detail = db.execute("SELECT * FROM store_items WHERE id=?", (item_id,)).fetchone()
-        if not item_detail:
-            continue
-        
-        price_per = item_detail['price']
-        total_price = price_per * quantity
-        total += total_price
-        
-        # Insert order record
-        db.execute("""
-            INSERT INTO store_orders (item_id, item_name, size, quantity, price, customer_name, customer_email, customer_phone, payment_method, order_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (item_id, item_detail['name'], size, quantity, total_price, name, email, phone, payment_method, 'pending'))
-        db.commit()
-        
-        # Get the inserted order ID
-        cursor = db.execute("SELECT last_insert_rowid()")
-        order_id = cursor.fetchone()[0]
-        order_ids.append(order_id)
-    
-    db.close()
-    
-    if not order_ids:
-        flash('Error creating order. Please try again.', 'error')
-        return redirect(url_for('members_store'))
-    
-    # Render confirmation
-    return render_template('store_confirmation.html', 
-        name=name, 
-        email=email, 
-        phone=phone, 
-        payment_method=payment_method, 
-        items=items, 
-        total=total, 
-        order_ids=order_ids,
-        pickup_location="Station 31")
+    return _submit_store_order('member', 'members_store')
 
 # ========== PART B: Events & Signup ==========
 @app.route('/members/events')
@@ -3894,6 +3834,10 @@ def members_events_create():
         flash('Please fill in all required fields.', 'error')
         return redirect(url_for('members_events'))
 
+    if not _valid_event_datetime(event_date, event_time):
+        flash('Enter a valid date and time.', 'error')
+        return redirect(url_for('members_events'))
+
     db = get_db()
     db.execute("""
         INSERT INTO events (title, description, location, event_date, event_time, event_type, signup_enabled, visibility, created_by)
@@ -3922,31 +3866,20 @@ def members_events_signup():
         return redirect(url_for('members_events'))
     
     db = get_db()
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            event = get_member_visible_event(db, event_id)
+            if not event or not event['signup_enabled']:
+                flash('Event not found or signup is unavailable.', 'error')
+                return redirect(url_for('members_events'))
+            db.execute('DELETE FROM event_declines WHERE event_id=? AND member_id=?', (event_id, member_id))
+            db.execute("""INSERT INTO event_signups (event_id, member_id, note)
+                SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM event_signups WHERE event_id=? AND member_id=?)""",
+                (event_id, member_id, note, event_id, member_id))
+    finally:
+        db.close()
 
-    if not get_member_visible_event(db, event_id):
-        db.close()
-        flash('Event not found.', 'error')
-        return redirect(url_for('members_events'))
-    
-    # Check if already signed up
-    existing = db.execute(
-        "SELECT * FROM event_signups WHERE event_id=? AND member_id=?",
-        (event_id, member_id)
-    ).fetchone()
-    
-    if existing:
-        flash('You are already signed up for this event.', 'error')
-        db.close()
-        return redirect(url_for('members_events'))
-    
-    # Add signup with optional note
-    db.execute("""
-        INSERT INTO event_signups (event_id, member_id, note)
-        VALUES (?, ?, ?)
-    """, (event_id, member_id, note))
-    db.commit()
-    db.close()
-    
     flash('You have signed up for the event!', 'success')
     return redirect(url_for('members_events_detail', event_id=event_id))
 
@@ -3998,28 +3931,29 @@ def members_events_cant_make_it():
         flash('Event not found.', 'error')
         return redirect(url_for('members_events'))
 
-    # Remove any existing signup first (can't be both signed up and declined)
-    db.execute("DELETE FROM event_signups WHERE event_id=? AND member_id=?", (event_id, member_id))
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            # Remove any existing signup first (can't be both signed up and declined)
+            db.execute("DELETE FROM event_signups WHERE event_id=? AND member_id=?", (event_id, member_id))
 
-    # Toggle decline
-    existing = db.execute(
-        "SELECT id FROM event_declines WHERE event_id=? AND member_id=?",
-        (event_id, member_id)
-    ).fetchone()
-
-    if existing:
-        db.execute("DELETE FROM event_declines WHERE event_id=? AND member_id=?", (event_id, member_id))
-    else:
-        try:
-            db.execute(
-                "INSERT INTO event_declines (event_id, member_id) VALUES (?, ?)",
+            # Toggle decline
+            existing = db.execute(
+                "SELECT id FROM event_declines WHERE event_id=? AND member_id=?",
                 (event_id, member_id)
-            )
-        except Exception:
-            pass
+            ).fetchone()
 
-    db.commit()
-    db.close()
+            if existing:
+                db.execute("DELETE FROM event_declines WHERE event_id=? AND member_id=?", (event_id, member_id))
+            else:
+                db.execute(
+                    "INSERT INTO event_declines (event_id, member_id) VALUES (?, ?)",
+                    (event_id, member_id)
+                )
+
+
+    finally:
+        db.close()
 
     return redirect(url_for('members_events'))
 
@@ -4037,28 +3971,29 @@ def members_event_detail_cant_make_it(event_id):
         flash('Event not found.', 'error')
         return redirect(url_for('members_events'))
 
-    # Remove any existing signup
-    db.execute("DELETE FROM event_signups WHERE event_id=? AND member_id=?", (event_id, member_id))
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            # Remove any existing signup
+            db.execute("DELETE FROM event_signups WHERE event_id=? AND member_id=?", (event_id, member_id))
 
-    # Toggle decline
-    existing = db.execute(
-        "SELECT id FROM event_declines WHERE event_id=? AND member_id=?",
-        (event_id, member_id)
-    ).fetchone()
-
-    if existing:
-        db.execute("DELETE FROM event_declines WHERE event_id=? AND member_id=?", (event_id, member_id))
-    else:
-        try:
-            db.execute(
-                "INSERT INTO event_declines (event_id, member_id) VALUES (?, ?)",
+            # Toggle decline
+            existing = db.execute(
+                "SELECT id FROM event_declines WHERE event_id=? AND member_id=?",
                 (event_id, member_id)
-            )
-        except Exception:
-            pass
+            ).fetchone()
 
-    db.commit()
-    db.close()
+            if existing:
+                db.execute("DELETE FROM event_declines WHERE event_id=? AND member_id=?", (event_id, member_id))
+            else:
+                db.execute(
+                    "INSERT INTO event_declines (event_id, member_id) VALUES (?, ?)",
+                    (event_id, member_id)
+                )
+
+
+    finally:
+        db.close()
 
     return redirect(url_for('members_events_detail', event_id=event_id))
 
@@ -5598,6 +5533,20 @@ def run_migrations():
         db.commit()
     except Exception:
         pass
+
+    # Upgrade legacy community tables explicitly; CREATE IF NOT EXISTS does not add columns.
+    community_columns = {row['name'] for row in db.execute('PRAGMA table_info(family_community_events)')}
+    for column, definition in (('category', "TEXT DEFAULT 'social'"), ('created_by_type', "TEXT DEFAULT 'family'"), ('created_by_id', 'INTEGER'), ('created_by_name', "TEXT DEFAULT 'Unknown'")):
+        if column not in community_columns:
+            db.execute(f'ALTER TABLE family_community_events ADD COLUMN {column} {definition}')
+    if 'created_by' in community_columns:
+        db.execute('UPDATE family_community_events SET created_by_id=created_by WHERE created_by_id IS NULL')
+    if 'user_type' in community_columns and 'created_by_type' not in community_columns:
+        db.execute("UPDATE family_community_events SET created_by_type=COALESCE(user_type, 'family')")
+    rsvp_columns = {row['name'] for row in db.execute('PRAGMA table_info(family_event_rsvps)')}
+    if 'user_name' not in rsvp_columns:
+        db.execute("ALTER TABLE family_event_rsvps ADD COLUMN user_name TEXT DEFAULT 'Unknown'")
+    db.commit()
 
     # Add section column to discussion_categories if it doesn't exist
     try:
