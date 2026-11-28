@@ -31,3 +31,6 @@ firebase_config.md
 migration-backups/
 static/images/
 uploads/
+
+# Runtime signing key and private uploads
+instance/

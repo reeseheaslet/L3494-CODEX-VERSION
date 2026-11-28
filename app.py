@@ -1,5 +1,6 @@
 import os
 import hashlib
+import hmac
 import json
 import secrets
 import uuid
@@ -21,8 +22,37 @@ import firebase_admin
 from firebase_admin import credentials, messaging as fcm_messaging
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'union-dev-secret-change-in-prod')
-app.config['WTF_CSRF_SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY', 'union-dev-secret-change-in-prod')
+def load_signing_key():
+    configured = os.environ.get('FLASK_SECRET_KEY')
+    if configured:
+        return configured
+    # Atomic publication ensures all workers use one persistent, private key.
+    directory = os.path.join(app.instance_path, 'security')
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    target = os.path.join(directory, 'signing-key')
+    temporary = os.path.join(directory, '.signing-key-' + uuid.uuid4().hex)
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as output:
+            output.write(secrets.token_hex(32))
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            pass
+        with open(target) as stored:
+            key = stored.read().strip()
+        if len(key) < 32:
+            raise RuntimeError('Invalid signing key file')
+        return key
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+app.secret_key = load_signing_key()
+app.config['WTF_CSRF_SECRET_KEY'] = app.secret_key
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
 csrf = CSRFProtect(app)
 
 # Initialize Firebase Admin SDK
@@ -89,10 +119,11 @@ STORAGE_WARNING_PERCENT = int(os.environ.get('STORAGE_WARNING_PERCENT', 80))
 STORAGE_STATUS_CACHE_SECONDS = int(os.environ.get('STORAGE_STATUS_CACHE_SECONDS', 300))
 _storage_status_cache = {'checked_at': 0, 'value': None}
 STORAGE_SCAN_EXCLUDED_DIRS = {'.git', '.venv', 'venv', '__pycache__'}
-UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'static/images/family')
-MEMBER_UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'static/images/members')
-PROFILE_PHOTO_FOLDER = os.path.join(os.path.dirname(__file__), 'static/images/profiles')
-DISCUSSION_ATTACHMENTS_FOLDER = os.path.join(os.path.dirname(__file__), 'static/images/discussion_attachments')
+PRIVATE_STORAGE = os.environ.get('PRIVATE_STORAGE', os.path.join(app.instance_path, 'private'))
+UPLOAD_FOLDER = os.path.join(PRIVATE_STORAGE, 'images/family')
+MEMBER_UPLOAD_FOLDER = os.path.join(PRIVATE_STORAGE, 'images/members')
+PROFILE_PHOTO_FOLDER = os.path.join(PRIVATE_STORAGE, 'images/profiles')
+DISCUSSION_ATTACHMENTS_FOLDER = os.path.join(PRIVATE_STORAGE, 'images/discussion_attachments')
 FIREGROUND_STUDIO_FOLDER = os.path.join(os.path.dirname(__file__), 'member_tools/fireground_studio')
 FIREGROUND_STUDIO_FILES = frozenset({
     'index.html',
@@ -272,35 +303,106 @@ def require_login():
         return False
     return True
 
+def session_password_version(password_hash):
+    return hmac.new(app.secret_key.encode(), password_hash.encode(), hashlib.sha256).hexdigest()
+
 @app.before_request
 def refresh_authenticated_member_role():
-    """Keep role-based access in sync when an administrator changes a member's role."""
-    if 'user_id' not in session or request.endpoint == 'static':
+    if 'user_id' not in session:
         return
-
     db = None
     try:
         db = get_db()
-        member = db.execute(
-            "SELECT role FROM members WHERE id = ?",
-            (session['user_id'],),
-        ).fetchone()
-        if member:
-            current_role = member['role']
-            current_values = {
-                'role': current_role,
-                'member_role': current_role,
-                'user_type': 'family' if current_role == 'family' else 'member',
-            }
-            for key, value in current_values.items():
-                if session.get(key) != value:
-                    session[key] = value
+        member = db.execute("SELECT role, status, password FROM members WHERE id = ?", (session['user_id'],)).fetchone()
+        if not member or member['status'] != 'active' or not hmac.compare_digest(session.get('password_version', ''), session_password_version(member['password'])):
+            session.clear()
+            return
+        role = member['role']
+        session.update(role=role, member_role=role, user_type='family' if role == 'family' else 'member', status=member['status'])
     except Exception:
-        # A temporary database error should not discard an otherwise valid session.
-        pass
+        session.clear()
+        abort(503)
     finally:
         if db is not None:
             db.close()
+
+@app.before_request
+def guard_discussion_targets():
+    endpoint = request.endpoint or ''
+    family = {'view_discussion_post', 'add_discussion_comment', 'family_discussion_comments', 'delete_discussion_post', 'lock_discussion_post', 'delete_discussion_comment', 'renew_discussion_post', 'toggle_reaction'}
+    member = {'view_member_discussion', 'add_member_discussion_comment', 'member_discussion_comments'}
+    if endpoint not in family | member or 'user_id' not in session:
+        return
+    section = 'family' if endpoint in family else 'member'
+    args = request.view_args or {}
+    post_id, comment_id = args.get('post_id'), args.get('comment_id')
+    if endpoint == 'toggle_reaction':
+        data = request.get_json(silent=True) or {}
+        post_id, comment_id = data.get('post_id'), data.get('comment_id')
+        if bool(post_id) == bool(comment_id):
+            abort(400)
+    db = get_db()
+    try:
+        if comment_id is not None:
+            row = db.execute("SELECT post_id FROM discussion_comments WHERE id = ? AND hidden = 0", (comment_id,)).fetchone()
+            if not row:
+                abort(404)
+            post_id = row['post_id']
+        if post_id is not None:
+            write = endpoint in {'add_discussion_comment', 'add_member_discussion_comment', 'toggle_reaction', 'renew_discussion_post'}
+            row = db.execute("SELECT p.locked FROM discussion_posts p JOIN discussion_categories c ON c.id = p.category_id WHERE p.id = ? AND c.section = ? AND p.hidden = 0 AND p.archived = 0", (post_id, section)).fetchone()
+            if not row:
+                abort(404)
+            if write and row['locked']:
+                abort(403)
+    finally:
+        db.close()
+
+@app.before_request
+def protect_private_static():
+    path = request.path
+    prefixes = ('documents/', 'images/family/', 'images/members/', 'images/profiles/', 'images/discussion_attachments/')
+    if not path.startswith('/static/'):
+        return
+    relative = path[len('/static/'):]
+    if not any(relative.startswith(prefix) for prefix in prefixes):
+        return
+    if not session.get('user_id'):
+        abort(401)
+    if relative.startswith(('documents/', 'images/members/')) and session.get('role') == 'family':
+        abort(403)
+    name = relative.rsplit('/', 1)[-1]
+    db = get_db()
+    try:
+        if relative.startswith(('images/family/', 'images/members/')):
+            table = 'family_photos' if relative.startswith('images/family/') else 'member_photos'
+            row = db.execute(f"SELECT status, uploader_id FROM {table} WHERE filename = ?", (name,)).fetchone()
+            if not row or (row['status'] != 'approved' and row['uploader_id'] != session['user_id'] and session.get('role') not in ('admin', 'super_admin')):
+                abort(404)
+        elif relative.startswith('images/discussion_attachments/'):
+            row = db.execute("""SELECT c.section FROM discussion_comments dc JOIN discussion_posts p ON p.id=dc.post_id JOIN discussion_categories c ON c.id=p.category_id WHERE dc.image_filename=? AND dc.hidden=0 AND p.hidden=0 AND p.archived=0""", (name,)).fetchone()
+            if not row or (row['section'] == 'member' and session.get('role') == 'family'):
+                abort(404)
+        elif relative.startswith('images/profiles/'):
+            if not db.execute("SELECT 1 FROM members WHERE profile_photo=?", (name,)).fetchone():
+                abort(404)
+    finally:
+        db.close()
+    # Legacy data is protected by this Flask route while awaiting migration.
+    # Static web-server mappings MUST NOT bypass this guard.
+    private_file = os.path.join(PRIVATE_STORAGE, relative)
+    directory = PRIVATE_STORAGE if os.path.isfile(private_file) else os.path.join(app.root_path, 'static')
+    response = send_from_directory(directory, relative, as_attachment=relative.startswith('documents/'))
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    return response
 
 def get_member_role():
     """Get current member's role from session"""
@@ -458,9 +560,23 @@ def events():
 
     return render_template('events.html', events=[dict(e) for e in public_events])
 
+# Per-worker, per-IP throttling; production should additionally enforce a shared upstream limit.
+_login_attempts = {}
+_login_attempts_lock = threading.Lock()
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
+        now = time.monotonic()
+        client_ip = request.remote_addr or 'unknown'
+        with _login_attempts_lock:
+            recent = [t for t in _login_attempts.get(client_ip, ()) if now - t < 300]
+            if len(recent) >= 20:
+                return 'Too many login attempts. Please try again later.', 429
+            recent.append(now)
+            _login_attempts[client_ip] = recent
+            if len(_login_attempts) > 10000:
+                _login_attempts.clear()
+                _login_attempts[client_ip] = recent
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '').strip()
         db = get_db()
@@ -476,7 +592,8 @@ def login():
                 # Plaintext match — upgrade to hashed
                 password_ok = True
                 db2 = get_db()
-                db2.execute("UPDATE members SET password=? WHERE id=?", (generate_password_hash(password), user['id']))
+                upgraded_hash = generate_password_hash(password)
+                db2.execute("UPDATE members SET password=? WHERE id=?", (upgraded_hash, user['id']))
                 db2.commit()
                 db2.close()
         db.close()
@@ -485,8 +602,10 @@ def login():
             if user['status'] != 'active':
                 flash('Your account is pending approval. Please contact your union representative.', 'error')
                 return render_template('login.html')
+            session.clear()
             session.permanent = True
             session['user_id'] = user['id']
+            session['password_version'] = session_password_version(upgraded_hash if user['password'] == password else user['password'])
             session['username'] = user['name']
             session['role'] = user['role']
             session['member_role'] = user['role']
@@ -522,7 +641,7 @@ def forgot_password():
                 flash('If that email is in our system, you\'ll receive a reset link shortly.', 'success')
                 return redirect(url_for('login'))
             token = secrets.token_urlsafe(32)
-            expires_at = (datetime.now() + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
+            expires_at = (datetime.utcnow() + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
             db.execute("INSERT INTO password_reset_tokens (member_id, token, expires_at) VALUES (?, ?, ?)",
                        (user['id'], token, expires_at))
             db.commit()
@@ -545,6 +664,8 @@ def forgot_password():
 @app.route('/reset-password/<token>', methods=['GET', 'POST'])
 def reset_password(token):
     db = get_db()
+    if request.method == 'POST':
+        db.execute('BEGIN IMMEDIATE')
     row = db.execute("""
         SELECT prt.*, m.name FROM password_reset_tokens prt
         JOIN members m ON m.id = prt.member_id
@@ -565,7 +686,7 @@ def reset_password(token):
             return render_template('reset_password.html', token=token)
         db.execute("UPDATE members SET password=? WHERE id=?",
                    (generate_password_hash(password), row['member_id']))
-        db.execute("UPDATE password_reset_tokens SET used=1 WHERE token=?", (token,))
+        db.execute("UPDATE password_reset_tokens SET used=1 WHERE member_id=?", (row['member_id'],))
         db.commit()
         db.close()
         flash('Password updated! You can now log in.', 'success')
@@ -1597,7 +1718,7 @@ def family_home():
         FROM discussion_posts dp
         LEFT JOIN members m ON dp.author_id = m.id
         LEFT JOIN discussion_categories dc ON dp.category_id = dc.id
-        WHERE dp.hidden = 0 AND dp.archived = 0
+        WHERE dp.hidden = 0 AND dp.archived = 0 AND dc.section = 'family'
         ORDER BY dp.created_at DESC LIMIT 5
     """).fetchall()
     
@@ -4468,7 +4589,9 @@ def reviewed_document_preview(url):
     if not preview:
         return None
     # Only manifest entries are read; neither database URLs nor request paths form paths.
-    source = os.path.join(app.root_path, preview['source'])
+    source = os.path.join(PRIVATE_STORAGE, preview['source'][len('static/'):])
+    if not os.path.isfile(source):
+        source = os.path.join(app.root_path, preview['source'])
     assets = [preview['pdf'], preview['text'], *preview['pages']]
     try:
         if not preview['pages'] or not all(
@@ -4612,7 +4735,7 @@ def add_document():
             flash('Document is too large. Maximum size is 10 MB.', 'error')
             return redirect(url_for('member_documents'))
         filename = f"{uuid.uuid4().hex}_{filename}"
-        documents_dir = os.path.join(app.root_path, 'static', 'documents')
+        documents_dir = os.path.join(PRIVATE_STORAGE, 'documents')
         os.makedirs(documents_dir, exist_ok=True)
         
         file_path = os.path.join(documents_dir, filename)
@@ -4646,7 +4769,7 @@ def delete_document(doc_id):
     if not document or not (is_admin() or document['added_by'] == get_member_id()):
         db.close(); flash('You can only delete documents you added.', 'error'); return redirect(url_for('member_documents'))
     if document['url'].startswith('/static/documents/'):
-        try: os.remove(os.path.join(app.root_path, document['url'].lstrip('/')))
+        try: os.remove(os.path.join(PRIVATE_STORAGE, document['url'][len('/static/'):]))
         except FileNotFoundError: pass
     db.execute("DELETE FROM member_documents WHERE id = ?", (doc_id,))
     db.commit()
@@ -4712,7 +4835,7 @@ def family_discussions():
         FROM discussion_posts dp
         LEFT JOIN members m ON dp.author_id = m.id
         LEFT JOIN discussion_categories dc ON dp.category_id = dc.id
-        WHERE dp.hidden = 0 AND dp.archived = 0
+        WHERE dp.hidden = 0 AND dp.archived = 0 AND dc.section = 'family'
         ORDER BY dp.created_at DESC LIMIT 5
     """).fetchall()
     
@@ -4738,7 +4861,7 @@ def family_discussion_category(category_slug):
     
     # Get category
     category = db.execute(
-        "SELECT * FROM discussion_categories WHERE slug = ?",
+        "SELECT * FROM discussion_categories WHERE slug = ? AND section = 'family'",
         (category_slug,)
     ).fetchone()
     
@@ -4807,12 +4930,15 @@ def new_discussion_post():
         
         # Get category to check expiry settings
         category = db.execute(
-            "SELECT expiry_days FROM discussion_categories WHERE id = ?",
+            "SELECT expiry_days FROM discussion_categories WHERE id = ? AND section = 'family'",
             (category_id,)
         ).fetchone()
         
+        if not category:
+            db.close()
+            abort(404)
         expires_at = None
-        if category and category['expiry_days']:
+        if category['expiry_days']:
             from datetime import timedelta
             expires_at = (datetime.now() + timedelta(days=category['expiry_days'])).isoformat()
         
@@ -5214,6 +5340,9 @@ def new_member_discussion():
         if not all([title, body, category_id]):
             flash('Please fill in all fields.', 'error')
             return render_template('member_discussion_new.html', categories=[dict(c) for c in categories], username=session.get('username',''), role=session.get('role','member'))
+        if not db.execute("SELECT 1 FROM discussion_categories WHERE id = ? AND section = 'member'", (category_id,)).fetchone():
+            db.close()
+            abort(404)
         from datetime import datetime
         db.execute(
             "INSERT INTO discussion_posts (category_id, author_id, title, body, created_at) VALUES (?, ?, ?, ?, ?)",
