@@ -1605,10 +1605,12 @@ def family_events():
     
     # Union-posted events visible in family section
     union_events = db.execute("""
-        SELECT * FROM events 
-        WHERE visibility LIKE '%family_section%' 
+        SELECT *, EXISTS(SELECT 1 FROM event_signups es
+                         WHERE es.event_id = events.id AND es.member_id = ?) AS user_signed_up
+        FROM events
+        WHERE instr(',' || replace(COALESCE(visibility, ''), ' ', '') || ',', ',family_section,') > 0
         ORDER BY event_date ASC
-    """).fetchall()
+    """, (session['user_id'],)).fetchall()
     
     # Community events created by family members or firefighters
     community_events = db.execute("""
@@ -1637,6 +1639,64 @@ def family_events():
         user_rsvps=user_rsvps,
         username=session.get('username', ''),
         role=session.get('role', 'member'))
+
+@app.route('/family/events/<int:event_id>/signup', methods=['POST'])
+def family_union_event_signup(event_id):
+    """Sign up the current user for an eligible family-visible union event."""
+    if not require_family_access():
+        return redirect(url_for('login'))
+
+    db = get_db()
+    if not db.execute("SELECT 1 FROM members WHERE id = ? AND status = 'active'", (session['user_id'],)).fetchone():
+        db.close()
+        flash('Your account is not active.', 'error')
+        return redirect(url_for('login'))
+    event = db.execute("""
+        SELECT signup_enabled FROM events WHERE id = ?
+        AND instr(',' || replace(COALESCE(visibility, ''), ' ', '') || ',', ',family_section,') > 0
+    """, (event_id,)).fetchone()
+    if not event or not event['signup_enabled']:
+        db.close()
+        flash('Event not found or signup is unavailable.', 'error')
+        return redirect(url_for('family_events'))
+
+    user_id = session['user_id']
+    db.execute("DELETE FROM event_declines WHERE event_id = ? AND member_id = ?", (event_id, user_id))
+    db.execute("""
+        INSERT INTO event_signups (event_id, member_id, note)
+        SELECT ?, ?, ? WHERE NOT EXISTS
+            (SELECT 1 FROM event_signups WHERE event_id = ? AND member_id = ?)
+    """, (event_id, user_id, request.form.get('note', '').strip(), event_id, user_id))
+    db.commit()
+    db.close()
+    flash('You are signed up for the event.', 'success')
+    return redirect(url_for('family_events'))
+
+@app.route('/family/events/<int:event_id>/cancel', methods=['POST'])
+def family_union_event_cancel(event_id):
+    """Cancel only the current user's signup for a family-visible event."""
+    if not require_family_access():
+        return redirect(url_for('login'))
+
+    db = get_db()
+    if not db.execute("SELECT 1 FROM members WHERE id = ? AND status = 'active'", (session['user_id'],)).fetchone():
+        db.close()
+        flash('Your account is not active.', 'error')
+        return redirect(url_for('login'))
+    event = db.execute("""
+        SELECT id FROM events WHERE id = ?
+        AND instr(',' || replace(COALESCE(visibility, ''), ' ', '') || ',', ',family_section,') > 0
+    """, (event_id,)).fetchone()
+    if not event:
+        db.close()
+        flash('Event not found.', 'error')
+        return redirect(url_for('family_events'))
+    db.execute("DELETE FROM event_signups WHERE event_id = ? AND member_id = ?",
+               (event_id, session['user_id']))
+    db.commit()
+    db.close()
+    flash('Your signup has been cancelled.', 'success')
+    return redirect(url_for('family_events'))
 
 @app.route('/family/events/create', methods=['POST'])
 def family_event_create():
@@ -3219,28 +3279,31 @@ def admin_delete_member():
     
     member_name = member['name']
     
-    # Delete related data first (foreign key cleanup)
-    # Remove family links where this member is the linked firefighter
-    db.execute("UPDATE members SET linked_member_id = NULL WHERE linked_member_id = ?", (member_id,))
-    # Delete any pending invites they sent
-    db.execute("DELETE FROM family_invitations WHERE firefighter_id = ?", (member_id,))
-    # Cascade delete all related data
-    db.execute('DELETE FROM event_signups WHERE member_id = ?', (member_id,))
-    db.execute('DELETE FROM chat_messages WHERE member_id = ?', (member_id,))
-    db.execute('DELETE FROM family_chat WHERE member_id = ?', (member_id,))
-    db.execute('DELETE FROM discussion_posts WHERE author_id = ?', (member_id,))
-    db.execute('DELETE FROM discussion_comments WHERE author_id = ?', (member_id,))
-    db.execute('DELETE FROM discussion_reactions WHERE member_id = ?', (member_id,))
-    db.execute('DELETE FROM push_tokens WHERE user_id = ?', (member_id,))
-    db.execute('DELETE FROM notification_preferences WHERE user_id = ?', (member_id,))
-    db.execute('DELETE FROM family_photos WHERE uploader_id = ?', (member_id,))
-    db.execute('DELETE FROM member_photos WHERE uploader_id = ?', (member_id,))
-    db.execute('DELETE FROM photo_comments WHERE author_id = ?', (member_id,))
-    # Delete the member
-    db.execute("DELETE FROM members WHERE id = ?", (member_id,))
-    db.commit()
-    db.close()
+    try:
+        with db:
+            # Delete related data first (foreign key cleanup)
+            # Remove family links where this member is the linked firefighter
+            db.execute("UPDATE members SET linked_member_id = NULL WHERE linked_member_id = ?", (member_id,))
+            # Delete any pending invites they sent
+            db.execute("DELETE FROM family_invitations WHERE firefighter_id = ?", (member_id,))
+            # Cascade delete all related data
+            db.execute('DELETE FROM event_signups WHERE member_id = ?', (member_id,))
+            db.execute('DELETE FROM chat_messages WHERE member_id = ?', (member_id,))
+            db.execute('DELETE FROM family_chat WHERE member_id = ?', (member_id,))
+            db.execute('DELETE FROM discussion_posts WHERE author_id = ?', (member_id,))
+            db.execute('DELETE FROM discussion_comments WHERE author_id = ?', (member_id,))
+            db.execute('DELETE FROM discussion_reactions WHERE member_id = ?', (member_id,))
+            db.execute('DELETE FROM push_tokens WHERE user_id = ?', (member_id,))
+            db.execute('DELETE FROM notification_preferences WHERE user_id = ?', (member_id,))
+            db.execute('DELETE FROM family_photos WHERE uploader_id = ?', (member_id,))
+            db.execute('DELETE FROM member_photos WHERE uploader_id = ?', (member_id,))
+            db.execute('DELETE FROM photo_comments WHERE commenter_id = ?', (member_id,))
+            # Delete the member
+            db.execute("DELETE FROM members WHERE id = ?", (member_id,))
     
+    finally:
+        db.close()
+
     flash(f'Member "{member_name}" has been permanently deleted.', 'success')
     return redirect('/admin?tab=members')
 

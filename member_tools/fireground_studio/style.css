@@ -20,3 +20,5 @@
 @media(max-width:950px){.studio-home-link{font-size:10px;padding:6px 2px}.project{min-width:100px}}
 
 .studio-home-link,.studio-present-home{min-height:44px;display:inline-flex;align-items:center;justify-content:center}.studio-present-home{border:1px solid var(--line);border-radius:6px;padding:8px;color:#ffad76;text-decoration:none;white-space:nowrap;font-weight:700}.studio-present-home:focus-visible{outline:2px solid var(--orange);outline-offset:2px}@media(max-width:950px){.studio-present-home{font-size:10px;padding:8px 7px}}
+
+@media(max-width:950px){.header-actions{justify-content:flex-start;overflow-x:auto;flex-wrap:nowrap}.header-actions button{flex:0 0 auto;white-space:nowrap}}

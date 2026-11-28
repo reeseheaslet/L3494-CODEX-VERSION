@@ -112,6 +112,21 @@
                     {% if event.description %}
                     <p class="text-gray-700 text-sm line-clamp-2">{{ event.description }}</p>
                     {% endif %}
+                    {% if event.user_signed_up %}
+                    <div class="mt-4 text-sm font-semibold text-green-700">You're signed up</div>
+                    <form method="POST" action="{{ url_for('family_union_event_cancel', event_id=event.id) }}" class="mt-2">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="bg-gray-200 hover:bg-gray-300 text-navy font-semibold px-4 py-2 rounded text-sm">Cancel signup</button>
+                    </form>
+                    {% elif event.signup_enabled %}
+                    <form method="POST" action="{{ url_for('family_union_event_signup', event_id=event.id) }}" class="mt-4 space-y-2">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <label class="block text-sm text-gray-600">Note (optional)
+                            <input type="text" name="note" class="block w-full border border-gray-300 rounded px-3 py-2 mt-1">
+                        </label>
+                        <button type="submit" class="bg-fire hover:bg-fire-dark text-white font-semibold px-4 py-2 rounded text-sm">Sign up</button>
+                    </form>
+                    {% endif %}
                 </div>
                 {% endfor %}
             </div>

@@ -100,7 +100,30 @@ $$('[data-tab]').forEach(b=>b.onclick=()=>{$$('[data-tab]').forEach(x=>x.classLi
 for(const [id,key]of[['projectName','name'],['briefing','briefing'],['notes','notes'],['duration','duration'],['wind','wind']]){let began=false;$('#'+id).onfocus=()=>began=false;$('#'+id).oninput=()=>{if(!began){snapshot();began=true;}project[key]=['duration','wind'].includes(key)?M.clamp($('#'+id).value,key==='duration'?15:-100,key==='duration'?3600:100):key==='name'?M.boundedName($('#'+id).value):$('#'+id).value;time=Math.min(time,project.duration);changed(false);if(key==='wind')$('#windValue').textContent=project.wind<0?'← '+Math.abs(project.wind):'→ '+project.wind;if(key==='duration'){$('#scrubber').max=project.duration;$('#durationLabel').textContent=' / '+clock(project.duration);renderCues();}};$('#'+id).onchange=()=>began=false;}
 $('#playBtn').onclick=togglePlay;$('#resetBtn').onclick=reset;wireSeek($('#scrubber'));wireSeek($('#presentSeek'));$('#cueBtn').onclick=()=>editCue();$('#libraryBtn').onclick=library;$('#newBtn').onclick=newProject;$('#presentBtn').onclick=present;$('#exitPresent').onclick=exitPresent;$('#presentPlay').onclick=togglePlay;$('#presentReset').onclick=reset;$('#blackoutBtn').onclick=()=>{black=!black;if(black)playing=false;$('#blackout').hidden=!black;$('#blackoutBtn').classList.toggle('active',black);syncTime();};$('#overlayBtn').onclick=()=>$('#presentOverlay').hidden=!$('#presentOverlay').hidden;$('#fullscreenBtn').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});else $('#presenter').requestFullscreen().catch(()=>toast('Fullscreen unavailable in this browser.'));};
 $('#addView').onclick=()=>{if(project.views.length>=24)return toast('Maximum 24 views per scenario.');snapshot();const v={id:M.uid(),name:['Alpha side','Bravo side','Charlie side','Delta side'][project.views.length]||'View '+(project.views.length+1),image:null,effects:[]};project.views.push(v);viewId=v.id;selected=null;changed();toast('View added. Add a photograph for this angle.');};
-$('#photoBtn').onclick=()=>$('#photoInput').click();$('#photoInput').onchange=async()=>{const file=$('#photoInput').files[0];$('#photoInput').value='';if(!file)return;if(!['image/jpeg','image/png','image/webp'].includes(file.type))return toast('Use a JPEG, PNG, or WebP photo.');if(file.size>40*1024*1024)return toast('Use a photo smaller than 40 MB.');const originProject=project,targetViewId=view().id,job=++photoLoadSerial;try{const bitmap=await createImageBitmap(file);const target=project.views.find(v=>v.id===targetViewId);if(project!==originProject||!target||job!==photoLoadSerial){bitmap.close();return toast('Photo import canceled because the scenario or photo selection changed. Choose the photo again in the intended view.');}const scale=Math.min(1,2560/Math.max(bitmap.width,bitmap.height)),off=document.createElement('canvas');off.width=Math.round(bitmap.width*scale);off.height=Math.round(bitmap.height*scale);const c=off.getContext('2d');c.fillStyle='#fff';c.fillRect(0,0,off.width,off.height);c.drawImage(bitmap,0,0,off.width,off.height);bitmap.close();snapshot();target.image=off.toDataURL('image/jpeg',.9);images.clear();changed();toast('Photo added locally. No image was uploaded.');}catch(e){toast('Could not read that photo. Try another JPEG or PNG.');}};
+function decodePhotoElement(file){return new Promise((resolve,reject)=>{const url=URL.createObjectURL(file);try{const image=new Image();image.onload=()=>{URL.revokeObjectURL(url);resolve(image);};image.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('Image decode failed'));};image.src=url;}catch(e){URL.revokeObjectURL(url);reject(e);}});}
+async function decodePhoto(file){if(typeof createImageBitmap==='function'){try{return await createImageBitmap(file);}catch(e){/* Try the browser's image element decoder too. */}}return decodePhotoElement(file);}
+const openPhotoPicker=()=>$('#photoInput').click();
+$('#photoBtn').onclick=openPhotoPicker;$('#headerPhotoBtn').onclick=openPhotoPicker;
+$('#photoInput').onchange=async()=>{
+ const file=$('#photoInput').files[0];$('#photoInput').value='';if(!file)return;
+ if(file.size>40*1024*1024)return toast('Use a photo smaller than 40 MB.');
+ const originProject=project,targetViewId=view().id,job=++photoLoadSerial;let decoded;
+ try{
+  decoded=await decodePhoto(file);
+  const target=project.views.find(v=>v.id===targetViewId);
+  if(project!==originProject||!target||job!==photoLoadSerial)return toast('Photo import canceled because the scenario or photo selection changed. Choose the photo again in the intended view.');
+  const width=decoded.naturalWidth||decoded.width,height=decoded.naturalHeight||decoded.height;
+  if(!width||!height)throw new Error('Invalid image dimensions');
+  const scale=Math.min(1,2560/Math.max(width,height)),off=document.createElement('canvas');
+  off.width=Math.round(width*scale);off.height=Math.round(height*scale);
+  const c=off.getContext('2d');c.fillStyle='#fff';c.fillRect(0,0,off.width,off.height);c.drawImage(decoded,0,0,off.width,off.height);
+  const image=off.toDataURL('image/jpeg',.9);
+  snapshot();target.image=image;images.clear();changed();
+  if(viewId===targetViewId&&document.body.dataset.pane==='views'&&matchMedia('(max-width: 950px)').matches)document.querySelector('[data-pane="scene"]').click();
+  toast('Photo added locally. No image was uploaded.');
+ }catch(e){toast('Could not read that photo. If it is HEIC, try saving or converting it to JPEG, then choose it again.');}
+ finally{if(decoded&&typeof decoded.close==='function')decoded.close();}
+};
 
 function download(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 function exportName(){return project.name.replace(/[^a-z0-9 _.-]/gi,'').trim()||'scenario';}
